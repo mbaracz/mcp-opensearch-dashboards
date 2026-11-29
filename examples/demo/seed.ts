@@ -3,7 +3,7 @@ import { configFromEnv } from '../../src/config.ts';
 import { Session } from '../../src/session.ts';
 
 const INDEX = 'logs-demo';
-const READER = 'logs-reader';
+const READER = 'mcp-reader';
 const READER_PASSWORD = 'Order-Trace-73!qk';
 
 const MINUTE = 60_000;
@@ -204,7 +204,4 @@ try {
 }
 
 console.log(`${docs.length} log lines from the last hour are in ${INDEX}.`);
-console.log(
-  `${READER} (password ${READER_PASSWORD}) can read logs-*, ` +
-    'but cannot write to it or read other indices.',
-);
+console.log(`${READER} (password ${READER_PASSWORD}) has a role that only reads logs-*.`);

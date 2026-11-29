@@ -15,8 +15,8 @@ node examples/demo/seed.ts
 ```
 
 `seed.ts` loads the logs from the last hour, adds the index pattern `logs-*` and creates the user
-`logs-reader` (password `Order-Trace-73!qk`), which can read `logs-*` but cannot write to it or
-read other indices. Run it again right before you record: it replaces the earlier logs.
+`mcp-reader` (password `Order-Trace-73!qk`) with a role that only reads `logs-*`. Run it again for
+fresh timestamps: it replaces the earlier logs.
 
 ## Connect an agent
 
@@ -30,7 +30,7 @@ For Claude Code, put this in `.mcp.json`:
       "args": ["-y", "mcp-opensearch-dashboards"],
       "env": {
         "OSD_MCP_SOURCES": "demo=http://localhost:5601",
-        "OSD_MCP_USER": "logs-reader",
+        "OSD_MCP_USER": "mcp-reader",
         "OSD_MCP_PASSWORD": "Order-Trace-73!qk"
       }
     }
