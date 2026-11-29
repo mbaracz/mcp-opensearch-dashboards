@@ -104,7 +104,10 @@ function doc(
 test('the server introduces itself and lists five read-only tools', async () => {
   const { client } = await connect();
 
-  assert.deepEqual(client.getServerVersion(), { name: 'lougger', version: '0.0.0-test' });
+  assert.deepEqual(client.getServerVersion(), {
+    name: 'mcp-opensearch-dashboards',
+    version: '0.0.0-test',
+  });
   assert.match(client.getInstructions() ?? '', /untrusted data/);
 
   const { tools } = await client.listTools();
@@ -674,7 +677,7 @@ test('a failed tool call is also written to the log, with the tool name', async 
 
   await call('list_index_patterns', { source: 'prod' });
   assert.deepEqual(logged, [
-    "lougger: list_index_patterns failed: Unknown source 'prod'. Available: dev.",
+    "mcp-opensearch-dashboards: list_index_patterns failed: Unknown source 'prod'. Available: dev.",
   ]);
 });
 

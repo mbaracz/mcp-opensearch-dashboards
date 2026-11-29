@@ -50,21 +50,21 @@ export function parseConfig(text: string): Config {
 }
 
 /**
- * Sources from LOUGGER_* variables, for a setup without a config file: several
- * environments in LOUGGER_SOURCES that share one user and one password.
- * Returns undefined when LOUGGER_SOURCES is not set.
+ * Sources from OSD_MCP_* variables, for a setup without a config file: several
+ * environments in OSD_MCP_SOURCES that share one user and one password.
+ * Returns undefined when OSD_MCP_SOURCES is not set.
  */
 export function configFromEnv(env: NodeJS.ProcessEnv = process.env): Config | undefined {
-  if (!env.LOUGGER_SOURCES?.trim()) {
+  if (!env.OSD_MCP_SOURCES?.trim()) {
     return undefined;
   }
 
-  const unset = ['LOUGGER_USER', 'LOUGGER_PASSWORD'].filter((name) => !env[name]);
+  const unset = ['OSD_MCP_USER', 'OSD_MCP_PASSWORD'].filter((name) => !env[name]);
   if (unset.length > 0) {
     throw new ConfigError(unset.map((name) => `${name} is not set`).join('\n'));
   }
 
-  const entries = env.LOUGGER_SOURCES.split(/[,\n]/)
+  const entries = env.OSD_MCP_SOURCES.split(/[,\n]/)
     .map((entry) => entry.trim())
     .filter((entry) => entry !== '');
 
@@ -75,12 +75,12 @@ export function configFromEnv(env: NodeJS.ProcessEnv = process.env): Config | un
     return {
       name: named ? named[1] : 'default',
       url: named ? named[2]?.trim() : entry,
-      user: env.LOUGGER_USER,
-      password_env: 'LOUGGER_PASSWORD',
-      tenant: env.LOUGGER_TENANT || undefined,
-      allow_self_signed: parseFlag(env.LOUGGER_ALLOW_SELF_SIGNED),
-      timeout_ms: parseNumber(env.LOUGGER_TIMEOUT_MS),
-      time_field: env.LOUGGER_TIME_FIELD || undefined,
+      user: env.OSD_MCP_USER,
+      password_env: 'OSD_MCP_PASSWORD',
+      tenant: env.OSD_MCP_TENANT || undefined,
+      allow_self_signed: parseFlag(env.OSD_MCP_ALLOW_SELF_SIGNED),
+      timeout_ms: parseNumber(env.OSD_MCP_TIMEOUT_MS),
+      time_field: env.OSD_MCP_TIME_FIELD || undefined,
     };
   });
 
@@ -134,13 +134,13 @@ const ENV_WORDING: Wording = {
   where([, index, key]) {
     // The name and the URL of a source come from its entry, everything else from a shared variable.
     if (key === 'name' || key === 'url' || key === undefined) {
-      return `LOUGGER_SOURCES entry ${Number(index) + 1}`;
+      return `OSD_MCP_SOURCES entry ${Number(index) + 1}`;
     }
 
-    return `LOUGGER_${String(key).toUpperCase()}`;
+    return `OSD_MCP_${String(key).toUpperCase()}`;
   },
-  noSources: 'LOUGGER_SOURCES is empty',
-  duplicateName: (name) => `LOUGGER_SOURCES: the name '${name}' is used twice`,
+  noSources: 'OSD_MCP_SOURCES is empty',
+  duplicateName: (name) => `OSD_MCP_SOURCES: the name '${name}' is used twice`,
 };
 
 function validate(raw: unknown, wording: Wording): Config {
@@ -233,10 +233,10 @@ export function loadConfig(path: string): Config {
 }
 
 export function defaultConfigPath(env: NodeJS.ProcessEnv = process.env): string {
-  if (env.LOUGGER_CONFIG) {
-    return env.LOUGGER_CONFIG;
+  if (env.OSD_MCP_CONFIG) {
+    return env.OSD_MCP_CONFIG;
   }
 
   const configHome = env.XDG_CONFIG_HOME || join(homedir(), '.config');
-  return join(configHome, 'lougger', 'config.toml');
+  return join(configHome, 'mcp-opensearch-dashboards', 'config.toml');
 }

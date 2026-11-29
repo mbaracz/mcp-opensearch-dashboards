@@ -199,7 +199,7 @@ export async function startFakeDashboards(
 }
 
 /**
- * Evaluates the parts of a search that Lougger's paging and trace lookup rely on:
+ * Evaluates the parts of a search that the server's paging and trace lookup rely on:
  * epoch_millis ranges, match_phrase, must_not ids, sort order and size.
  * query_string and date-math ranges are recorded but match everything.
  */

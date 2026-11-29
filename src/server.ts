@@ -32,9 +32,9 @@ export type ServerOptions = {
   /** Where failures are written for the person running the server. stderr by default. */
   log?: (line: string) => void;
 };
-export type LouggerServer = McpServer & { closeClients(): Promise<void> };
+export type OsdMcpServer = McpServer & { closeClients(): Promise<void> };
 
-export function createServer(config: Config, options: ServerOptions): LouggerServer {
+export function createServer(config: Config, options: ServerOptions): OsdMcpServer {
   const cursors = new CursorStore();
   const log = options.log ?? console.error;
 
@@ -50,7 +50,9 @@ export function createServer(config: Config, options: ServerOptions): LouggerSer
       const message = e instanceof Error ? e.message : String(e);
 
       // Anything else is a bug in this server, and its stack is what finds it.
-      log(`lougger: ${tool} failed: ${expected ? message : ((e as Error).stack ?? message)}`);
+      log(
+        `mcp-opensearch-dashboards: ${tool} failed: ${expected ? message : ((e as Error).stack ?? message)}`,
+      );
 
       return { isError: true, content: [{ type: 'text', text: message }] };
     }
@@ -71,7 +73,7 @@ export function createServer(config: Config, options: ServerOptions): LouggerSer
   };
 
   const server = new McpServer(
-    { name: 'lougger', version: options.version },
+    { name: 'mcp-opensearch-dashboards', version: options.version },
     { instructions: INSTRUCTIONS },
   );
 

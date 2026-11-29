@@ -1,13 +1,13 @@
-# Lougger
+# mcp-opensearch-dashboards
 
-Lougger is an MCP server that lets an AI agent read application logs from OpenSearch Dashboards.
+mcp-opensearch-dashboards is an MCP server that lets an AI agent read application logs from OpenSearch Dashboards.
 The agent can search log lines and pull one trace grouped by Kubernetes namespace and app, so it can tell which service broke a request.
 
 ## Why
 
 Working out where a request failed usually means opening Dashboards, searching one service, copying the trace id, and searching again in the next namespace.
 An agent can do that loop on its own if it can run the searches.
-On many clusters the OpenSearch API is not reachable from a laptop and Dashboards is the only way in, so Lougger talks to Dashboards the way the browser does:
+On many clusters the OpenSearch API is not reachable from a laptop and Dashboards is the only way in, so mcp-opensearch-dashboards talks to Dashboards the way the browser does:
 it logs in with the login form, keeps the session cookie and sends its searches through the Dev Tools console proxy.
 
 It only reads logs. The one thing it sets in Dashboards is the tenant of its own session.
@@ -56,27 +56,27 @@ and keeps it in its secret storage, so the file holds no secret and can be commi
   "inputs": [
     {
       "type": "promptString",
-      "id": "lougger-password",
+      "id": "osd-mcp-password",
       "description": "Dashboards password",
       "password": true
     }
   ],
   "servers": {
-    "lougger": {
+    "mcp-opensearch-dashboards": {
       "type": "stdio",
       "command": "npx",
-      "args": ["-y", "lougger"],
+      "args": ["-y", "mcp-opensearch-dashboards"],
       "env": {
-        "LOUGGER_SOURCES": "dev=https://dashboards-dev.example.com/, prod=https://dashboards.example.com/",
-        "LOUGGER_USER": "logs-reader",
-        "LOUGGER_PASSWORD": "${input:lougger-password}"
+        "OSD_MCP_SOURCES": "dev=https://dashboards-dev.example.com/, prod=https://dashboards.example.com/",
+        "OSD_MCP_USER": "logs-reader",
+        "OSD_MCP_PASSWORD": "${input:osd-mcp-password}"
       }
     }
   }
 }
 ```
 
-Each `name=url` pair in `LOUGGER_SOURCES` is one source, and the agent picks an environment by its
+Each `name=url` pair in `OSD_MCP_SOURCES` is one source, and the agent picks an environment by its
 name. With a single Dashboards, the bare URL is enough and the source is called `default`.
 
 For Claude Code, put this in `.mcp.json`. The password comes from the environment Claude Code runs
@@ -85,13 +85,13 @@ in.
 ```json
 {
   "mcpServers": {
-    "lougger": {
+    "mcp-opensearch-dashboards": {
       "command": "npx",
-      "args": ["-y", "lougger"],
+      "args": ["-y", "mcp-opensearch-dashboards"],
       "env": {
-        "LOUGGER_SOURCES": "dev=https://dashboards-dev.example.com/, prod=https://dashboards.example.com/",
-        "LOUGGER_USER": "logs-reader",
-        "LOUGGER_PASSWORD": "${LOUGGER_PASSWORD}"
+        "OSD_MCP_SOURCES": "dev=https://dashboards-dev.example.com/, prod=https://dashboards.example.com/",
+        "OSD_MCP_USER": "logs-reader",
+        "OSD_MCP_PASSWORD": "${OSD_MCP_PASSWORD}"
       }
     }
   }
@@ -102,25 +102,25 @@ To try the settings from a terminal, run the check. It logs in to every source, 
 patterns and runs one search.
 
 ```sh
-LOUGGER_SOURCES='https://dashboards.example.com/' LOUGGER_USER='logs-reader' \
-  LOUGGER_PASSWORD='your password' npx lougger --check
+OSD_MCP_SOURCES='https://dashboards.example.com/' OSD_MCP_USER='logs-reader' \
+  OSD_MCP_PASSWORD='your password' npx mcp-opensearch-dashboards --check
 ```
 
 ## Configuration
 
-These variables apply to every source in `LOUGGER_SOURCES`.
+These variables apply to every source in `OSD_MCP_SOURCES`.
 
 | Variable                    | Default      | Meaning                                          |
 | --------------------------- | ------------ | ------------------------------------------------ |
-| `LOUGGER_SOURCES`           | required     | `name=url` pairs separated by commas, or one URL |
-| `LOUGGER_USER`              | required     | User name                                        |
-| `LOUGGER_PASSWORD`          | required     | Password                                         |
-| `LOUGGER_TENANT`            | `global`     | `global` or `private`                            |
-| `LOUGGER_TIMEOUT_MS`        | `30000`      | Per request                                      |
-| `LOUGGER_ALLOW_SELF_SIGNED` | `false`      | `true` skips TLS certificate checks              |
-| `LOUGGER_TIME_FIELD`        | `@timestamp` | Date field for time ranges and ordering          |
+| `OSD_MCP_SOURCES`           | required     | `name=url` pairs separated by commas, or one URL |
+| `OSD_MCP_USER`              | required     | User name                                        |
+| `OSD_MCP_PASSWORD`          | required     | Password                                         |
+| `OSD_MCP_TENANT`            | `global`     | `global` or `private`                            |
+| `OSD_MCP_TIMEOUT_MS`        | `30000`      | Per request                                      |
+| `OSD_MCP_ALLOW_SELF_SIGNED` | `false`      | `true` skips TLS certificate checks              |
+| `OSD_MCP_TIME_FIELD`        | `@timestamp` | Date field for time ranges and ordering          |
 
-For a company CA, set `NODE_EXTRA_CA_CERTS=/path/to/ca.pem` and leave `LOUGGER_ALLOW_SELF_SIGNED`
+For a company CA, set `NODE_EXTRA_CA_CERTS=/path/to/ca.pem` and leave `OSD_MCP_ALLOW_SELF_SIGNED`
 off.
 
 If Dashboards is only reachable through an HTTP proxy, set `HTTPS_PROXY` (or `HTTP_PROXY` for an
@@ -138,11 +138,11 @@ option.
 name = "prod"
 url = "https://dashboards.example.com/"
 user = "logs-reader"
-password_env = "LOUGGER_PROD_PASSWORD"
+password_env = "OSD_MCP_PROD_PASSWORD"
 ```
 
-`--config <file>` always wins. Without it, `LOUGGER_SOURCES` is used when it is set. Otherwise the
-file is `$LOUGGER_CONFIG`, else `~/.config/lougger/config.toml`.
+`--config <file>` always wins. Without it, `OSD_MCP_SOURCES` is used when it is set. Otherwise the
+file is `$OSD_MCP_CONFIG`, else `~/.config/mcp-opensearch-dashboards/config.toml`.
 
 ## Limitations
 
@@ -165,7 +165,7 @@ file is `$LOUGGER_CONFIG`, else `~/.config/lougger/config.toml`.
 
 ## Security
 
-Give Lougger an account that can only read the log indices. That account is the real limit on what
+Give mcp-opensearch-dashboards an account that can only read the log indices. That account is the real limit on what
 an agent can see.
 
 Passwords are read from environment variables. A `password` key in the config file is rejected, and

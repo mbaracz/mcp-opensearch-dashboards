@@ -13,22 +13,22 @@ import {
 import { Dashboards } from './dashboards.ts';
 import { createServer } from './server.ts';
 
-const USAGE = `Usage: lougger [options]
+const USAGE = `Usage: mcp-opensearch-dashboards [options]
 
-Runs the Lougger MCP server on stdio. MCP clients start it themselves.
+Runs the mcp-opensearch-dashboards MCP server on stdio. MCP clients start it themselves.
 
 Options:
-  -c, --config <file>  config file (default: $LOUGGER_CONFIG, else ~/.config/lougger/config.toml)
+  -c, --config <file>  config file (default: $OSD_MCP_CONFIG, else ~/.config/mcp-opensearch-dashboards/config.toml)
       --check          log in to every source, list its index patterns, run one search, and exit
   -v, --version        print the version
   -h, --help           print this help
 
 Without a config file, set the sources with environment variables:
-  LOUGGER_SOURCES      "dev=https://dev.example/, prod=https://prod.example/" or one bare URL
-  LOUGGER_USER         user name, shared by all sources
-  LOUGGER_PASSWORD     password, shared by all sources
-  optional, for all sources: LOUGGER_TENANT (global | private), LOUGGER_TIME_FIELD,
-                             LOUGGER_TIMEOUT_MS, LOUGGER_ALLOW_SELF_SIGNED (true | false)`;
+  OSD_MCP_SOURCES      "dev=https://dev.example/, prod=https://prod.example/" or one bare URL
+  OSD_MCP_USER         user name, shared by all sources
+  OSD_MCP_PASSWORD     password, shared by all sources
+  optional, for all sources: OSD_MCP_TENANT (global | private), OSD_MCP_TIME_FIELD,
+                             OSD_MCP_TIMEOUT_MS, OSD_MCP_ALLOW_SELF_SIGNED (true | false)`;
 
 const EXIT_OK = 0;
 const EXIT_FAILED = 1;
@@ -67,7 +67,7 @@ async function main(): Promise<number | undefined> {
       throw e;
     }
 
-    console.error(`Lougger: ${e.message}`);
+    console.error(`mcp-opensearch-dashboards: ${e.message}`);
     return EXIT_USAGE;
   }
 
@@ -82,7 +82,7 @@ async function main(): Promise<number | undefined> {
 }
 
 /**
- * An explicit --config wins, then LOUGGER_SOURCES, then the config file.
+ * An explicit --config wins, then OSD_MCP_SOURCES, then the config file.
  */
 function readConfig(configFlag: string | undefined): Config {
   if (configFlag !== undefined) {
@@ -91,8 +91,10 @@ function readConfig(configFlag: string | undefined): Config {
 
   const fromEnv = configFromEnv();
   if (fromEnv) {
-    if (process.env.LOUGGER_CONFIG) {
-      console.error('Lougger: warning: LOUGGER_CONFIG is ignored because LOUGGER_SOURCES is set.');
+    if (process.env.OSD_MCP_CONFIG) {
+      console.error(
+        'mcp-opensearch-dashboards: warning: OSD_MCP_CONFIG is ignored because OSD_MCP_SOURCES is set.',
+      );
     }
 
     return fromEnv;
@@ -101,7 +103,7 @@ function readConfig(configFlag: string | undefined): Config {
   const path = defaultConfigPath();
   if (!existsSync(path)) {
     throw new ConfigError(
-      `No configuration found. Set LOUGGER_SOURCES, LOUGGER_USER and LOUGGER_PASSWORD, ` +
+      `No configuration found. Set OSD_MCP_SOURCES, OSD_MCP_USER and OSD_MCP_PASSWORD, ` +
         `or create ${path}.`,
     );
   }
@@ -129,7 +131,7 @@ function warnAboutPlainHttp(config: Config): void {
 
     if (protocol === 'http:' && !isLocal) {
       console.error(
-        `Lougger: warning: source '${source.name}' uses http, ` +
+        `mcp-opensearch-dashboards: warning: source '${source.name}' uses http, ` +
           'so its password and logs cross the network unencrypted.',
       );
     }
@@ -197,6 +199,6 @@ try {
 } catch (e) {
   const details = e instanceof Error ? (e.stack ?? e.message) : String(e);
 
-  console.error(`Lougger: ${details}`);
+  console.error(`mcp-opensearch-dashboards: ${details}`);
   process.exitCode = EXIT_FAILED;
 }

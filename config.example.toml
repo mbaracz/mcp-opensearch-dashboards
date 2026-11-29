@@ -1,11 +1,11 @@
-# Copy to ~/.config/lougger/config.toml (or pass --config). One [[source]] per OpenSearch Dashboards.
+# Copy to ~/.config/mcp-opensearch-dashboards/config.toml (or pass --config). One [[source]] per OpenSearch Dashboards.
 # Passwords are never stored here. password_env names the environment variable that holds the password.
 
 [[source]]
 name = "dev"                      # what the agent passes as `source`
 url = "http://127.0.0.1:5601/"    # OpenSearch Dashboards base URL
 user = "admin"
-password_env = "LOUGGER_DEV_PASSWORD"
+password_env = "OSD_MCP_DEV_PASSWORD"
 
 # Optional settings, shown with their defaults
 # tenant = "global"               # global | private
