@@ -4,11 +4,12 @@ OpenSearch and OpenSearch Dashboards 2.18 on your machine, with logs from a smal
 Kubernetes. Only Dashboards is published, on `127.0.0.1:5601`, so the agent reaches the logs the
 same way as on a cluster where the OpenSearch API is closed.
 
-You need Docker and Node.js 22.19 or newer. Run the commands from the root of the repository.
+You need Docker, Node.js 22.19 or newer and pnpm. Run the commands from the root of the repository.
 
 ## Start
 
 ```sh
+pnpm install
 docker compose -f examples/demo/docker-compose.yml up -d --wait
 node examples/demo/seed.ts
 ```
