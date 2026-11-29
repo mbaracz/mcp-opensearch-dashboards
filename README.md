@@ -3,6 +3,10 @@
 mcp-opensearch-dashboards is an MCP server that lets an AI agent read application logs from OpenSearch Dashboards.
 The agent can search log lines and pull one trace grouped by Kubernetes namespace and app, so it can tell which service broke a request.
 
+![Claude Code is asked why checkout failed for order 123 and finds that fraud-check in the risk namespace cannot reach its Redis](docs/demo.gif)
+
+Recorded with Claude Code on the [local demo](examples/demo), sped up 2x.
+
 ## Why
 
 Working out where a request failed usually means opening Dashboards, searching one service, copying the trace id, and searching again in the next namespace.
