@@ -18,7 +18,8 @@ const USAGE = `Usage: mcp-opensearch-dashboards [options]
 Runs the mcp-opensearch-dashboards MCP server on stdio. MCP clients start it themselves.
 
 Options:
-  -c, --config <file>  config file (default: $OSD_MCP_CONFIG, else ~/.config/mcp-opensearch-dashboards/config.toml)
+  -c, --config <file>  config file (default: $OSD_MCP_CONFIG, else mcp-opensearch-dashboards/config.toml
+                       in $XDG_CONFIG_HOME or ~/.config)
       --check          log in to every source, list its index patterns, run one search, and exit
   -v, --version        print the version
   -h, --help           print this help

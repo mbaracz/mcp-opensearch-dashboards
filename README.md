@@ -97,13 +97,13 @@ sample logs and a user for the agent.
 
 ## Tools
 
-| Tool                  | What it does                                                            |
-| --------------------- | ----------------------------------------------------------------------- |
-| `list_sources`        | The configured Dashboards instances                                     |
-| `list_index_patterns` | Index patterns of a source, for example `logs-*`                        |
-| `list_fields`         | Field names and types of an index pattern, for writing queries          |
-| `search_logs`         | Lines matching a query, a time range, or both, newest first             |
-| `get_trace`           | The lines of one trace, oldest first, grouped by namespace and then app |
+| Tool                  | What it does                                                              |
+| --------------------- | ------------------------------------------------------------------------- |
+| `list_sources`        | The configured Dashboards instances                                       |
+| `list_index_patterns` | Index patterns of a source, for example `logs-*`                          |
+| `list_fields`         | Field names and types of an index pattern, up to 300, for writing queries |
+| `search_logs`         | Lines matching a query, a time range, or both, newest first               |
+| `get_trace`           | The lines of one trace, oldest first, grouped by namespace and then app   |
 
 `search_logs` takes a Lucene query (`query_string`) and time bounds as ISO 8601 or date math
 (`now-1h`). It is the syntax of the Dashboards search bar with DQL switched off, so write `AND`,
@@ -124,7 +124,7 @@ These variables apply to every source in `OSD_MCP_SOURCES`.
 | `OSD_MCP_USER`              | required     | User name                                        |
 | `OSD_MCP_PASSWORD`          | required     | Password                                         |
 | `OSD_MCP_TENANT`            | `global`     | `global` or `private`                            |
-| `OSD_MCP_TIMEOUT_MS`        | `30000`      | Per request                                      |
+| `OSD_MCP_TIMEOUT_MS`        | `30000`      | Per request, from 1000 to 300000                 |
 | `OSD_MCP_ALLOW_SELF_SIGNED` | `false`      | `true` skips TLS certificate checks              |
 | `OSD_MCP_TIME_FIELD`        | `@timestamp` | Date field for time ranges and ordering          |
 
@@ -232,6 +232,6 @@ by namespace and app, with field names you can configure. Pick another server wh
 | Server                                                                                                                       | Reaches the data through                        | Pick it when                                                                                       |
 | ---------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------- | -------------------------------------------------------------------------------------------------- |
 | [opensearch-mcp-server-py](https://github.com/opensearch-project/opensearch-mcp-server-py), by the OpenSearch project        | The OpenSearch REST API                         | The agent can reach the API. It covers much more than logs, supports AWS IAM, and can also write.  |
-| [In-cluster MCP server](https://docs.opensearch.org/latest/ml-commons-plugin/mcp/in-cluster-mcp-server/), part of OpenSearch | The REST API of the cluster it runs in          | You run OpenSearch 3.3 or newer, can reach its API and want no extra process.                      |
+| [In-cluster MCP server](https://docs.opensearch.org/latest/ml-commons-plugin/mcp/in-cluster-mcp-server/), part of OpenSearch | The REST API of the cluster it runs in          | It needs OpenSearch 3.3 or newer and access to the API, and runs without an extra process.         |
 | [opensearch-dashboard-mcp](https://pypi.org/project/opensearch-dashboard-mcp/)                                               | Dashboards, the search endpoint behind Discover | Your account cannot use the Dev Tools console, or you need a tenant other than Global and Private. |
 | [mcp-opensearch](https://github.com/bunnyiesart/mcp-opensearch)                                                              | The Dashboards console, or the REST API         | You want aggregations, PPL or alerting data, read-only.                                            |
