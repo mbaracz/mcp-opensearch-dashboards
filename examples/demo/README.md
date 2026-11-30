@@ -18,6 +18,10 @@ node examples/demo/seed.ts
 `mcp-reader` (password `Order-Trace-73!qk`) with a role that only reads `logs-*`. Run it again for
 fresh timestamps: it replaces the earlier logs.
 
+For another version, set `OPENSEARCH_VERSION` and `DASHBOARDS_VERSION` for both commands. Before
+2.12 also set `OPENSEARCH_INITIAL_ADMIN_PASSWORD=admin`. OpenSearch 2.0 to 2.3 only starts on a
+cgroup v2 host with `OPENSEARCH_JAVA_OPTS='-Xms512m -Xmx512m -XX:-UseContainerSupport'`.
+
 ## Connect an agent
 
 For Claude Code, put this in `.mcp.json`:

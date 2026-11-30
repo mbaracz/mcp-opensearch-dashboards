@@ -42,7 +42,9 @@ You need:
 - The Dev Tools console enabled in Dashboards, and an account that can use it and read the log
   indices. All searches go through the console.
 
-Tested with OpenSearch 2.18 and OpenSearch Dashboards 2.18, in the Global and the Private tenant.
+Tested with the latest patch of every minor release of OpenSearch and OpenSearch Dashboards from 1.0
+to 3.10, in the Global and the Private tenant. `node test/compat.ts <version>` runs the same test on
+another version.
 
 Your MCP client starts and stops the server itself, so there is nothing to keep running. The whole
 setup can live in the client's MCP config: the Dashboards URLs, one user and one password.
@@ -154,9 +156,9 @@ Give the server an account that can only read the log indices. That account is t
 what an agent can see: `index_pattern` is not limited to the saved index patterns, so the agent can
 search any index the account can read.
 
-On OpenSearch 2.18 the role below is enough, together with the built-in `kibana_user` role that
-Dashboards needs for listing index patterns. The role only reads `logs-*`, and `kibana_user` adds
-the saved objects of Dashboards. The [demo seed](examples/demo/seed.ts) creates such a user.
+The role below is enough, together with the built-in `kibana_user` role that Dashboards needs for
+listing index patterns. The role only reads `logs-*`, and `kibana_user` adds the saved objects of
+Dashboards. The [demo seed](examples/demo/seed.ts) creates such a user.
 
 ```json
 {

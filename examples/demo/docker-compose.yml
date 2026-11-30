@@ -2,10 +2,10 @@ name: osd-mcp-demo
 
 services:
   opensearch:
-    image: opensearchproject/opensearch:2.18.0
+    image: opensearchproject/opensearch:${OPENSEARCH_VERSION:-2.18.0}
     environment:
       discovery.type: single-node
-      OPENSEARCH_JAVA_OPTS: -Xms512m -Xmx512m
+      OPENSEARCH_JAVA_OPTS: ${OPENSEARCH_JAVA_OPTS:--Xms512m -Xmx512m}
       OPENSEARCH_INITIAL_ADMIN_PASSWORD: ${OPENSEARCH_INITIAL_ADMIN_PASSWORD:-Demo-Cluster-48!kq}
     healthcheck:
       # 503 until the security plugin has set itself up.
@@ -15,7 +15,7 @@ services:
       retries: 40
 
   dashboards:
-    image: opensearchproject/opensearch-dashboards:2.18.0
+    image: opensearchproject/opensearch-dashboards:${DASHBOARDS_VERSION:-2.18.0}
     environment:
       OPENSEARCH_HOSTS: '["https://opensearch:9200"]'
     ports:
