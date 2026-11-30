@@ -18,7 +18,7 @@ before(async () => {
   fake = await startFakeDashboards();
   fake.docs = [{ _id: 'a', _source: { '@timestamp': '2026-11-25T10:00:00Z' } }];
 
-  dir = mkdtempSync(join(tmpdir(), 'lougger-test-'));
+  dir = mkdtempSync(join(tmpdir(), 'osd-mcp-test-'));
   configPath = join(dir, 'config.toml');
   writeFileSync(
     configPath,
@@ -35,7 +35,7 @@ type Result = { code: number; stdout: string; stderr: string };
 
 function run(args: string[], env: NodeJS.ProcessEnv = {}): Promise<Result> {
   return new Promise((resolve) => {
-    const options = { env: { ...process.env, LOUGGER_CONFIG: '', ...env } };
+    const options = { env: { ...process.env, OSD_MCP_CONFIG: '', ...env } };
 
     execFile(process.execPath, [CLI, ...args], options, (error, stdout, stderr) => {
       const code = typeof error?.code === 'number' ? error.code : 0;
@@ -54,7 +54,7 @@ test('--version prints the package version', async () => {
 test('--help prints the usage', async () => {
   const result = await run(['--help']);
 
-  assert.match(result.stdout, /Usage: lougger/);
+  assert.match(result.stdout, /Usage: mcp-opensearch-dashboards/);
   assert.equal(result.code, 0);
 });
 
@@ -63,7 +63,7 @@ test('an unknown option exits with 2 and shows the usage', async () => {
 
   assert.equal(result.code, 2);
   assert.match(result.stderr, /Unknown option '--bogus'/);
-  assert.match(result.stderr, /Usage: lougger/);
+  assert.match(result.stderr, /Usage: mcp-opensearch-dashboards/);
 });
 
 test('a missing config file exits with 2 and names the file', async () => {
@@ -120,11 +120,11 @@ test('--help says what --check does', async () => {
   assert.match(result.stdout, /--check .*index patterns, run one search/);
 });
 
-test('LOUGGER_* variables are enough, no config file needed', async () => {
+test('OSD_MCP_* variables are enough, no config file needed', async () => {
   const env = {
-    LOUGGER_SOURCES: `dev=${fake.url}, prod=${fake.url}/`,
-    LOUGGER_USER: 'reader',
-    LOUGGER_PASSWORD: PASSWORD,
+    OSD_MCP_SOURCES: `dev=${fake.url}, prod=${fake.url}/`,
+    OSD_MCP_USER: 'reader',
+    OSD_MCP_PASSWORD: PASSWORD,
   };
   const result = await run(['--check'], { ...env, XDG_CONFIG_HOME: dir });
 
@@ -134,46 +134,46 @@ test('LOUGGER_* variables are enough, no config file needed', async () => {
 });
 
 test('a missing password variable stops the start instead of the first tool call', async () => {
-  const env = { LOUGGER_SOURCES: fake.url, LOUGGER_USER: 'reader', LOUGGER_PASSWORD: '' };
+  const env = { OSD_MCP_SOURCES: fake.url, OSD_MCP_USER: 'reader', OSD_MCP_PASSWORD: '' };
   const result = await run(['--check'], env);
 
   assert.equal(result.code, 2);
-  assert.match(result.stderr, /LOUGGER_PASSWORD is not set/);
+  assert.match(result.stderr, /OSD_MCP_PASSWORD is not set/);
 });
 
-test('LOUGGER_CONFIG next to LOUGGER_SOURCES is ignored with a warning', async () => {
+test('OSD_MCP_CONFIG next to OSD_MCP_SOURCES is ignored with a warning', async () => {
   const env = {
-    LOUGGER_SOURCES: fake.url,
-    LOUGGER_USER: 'reader',
-    LOUGGER_PASSWORD: PASSWORD,
-    LOUGGER_CONFIG: join(dir, 'unused.toml'),
+    OSD_MCP_SOURCES: fake.url,
+    OSD_MCP_USER: 'reader',
+    OSD_MCP_PASSWORD: PASSWORD,
+    OSD_MCP_CONFIG: join(dir, 'unused.toml'),
   };
   const result = await run(['--check'], env);
 
   assert.equal(result.code, 0, result.stderr);
-  assert.match(result.stderr, /LOUGGER_CONFIG is ignored because LOUGGER_SOURCES is set/);
+  assert.match(result.stderr, /OSD_MCP_CONFIG is ignored because OSD_MCP_SOURCES is set/);
 });
 
 test('with neither variables nor a file, the error says how to configure', async () => {
   const result = await run(['--check'], { XDG_CONFIG_HOME: join(dir, 'empty') });
 
   assert.equal(result.code, 2);
-  assert.match(result.stderr, /Set LOUGGER_SOURCES, LOUGGER_USER and LOUGGER_PASSWORD/);
+  assert.match(result.stderr, /Set OSD_MCP_SOURCES, OSD_MCP_USER and OSD_MCP_PASSWORD/);
 });
 
 test('a broken config file is reported as broken, without advice to create it', async () => {
   const brokenPath = join(dir, 'broken.toml');
   writeFileSync(brokenPath, '[[source]]\nname = "dev"\n');
 
-  const result = await run(['--check'], { LOUGGER_CONFIG: brokenPath });
+  const result = await run(['--check'], { OSD_MCP_CONFIG: brokenPath });
 
   assert.equal(result.code, 2);
   assert.match(result.stderr, /source #1\.url/);
   assert.doesNotMatch(result.stderr, /No configuration found/);
 });
 
-test('the config path falls back to LOUGGER_CONFIG', async () => {
-  const result = await run(['--check'], { PW: PASSWORD, LOUGGER_CONFIG: configPath });
+test('the config path falls back to OSD_MCP_CONFIG', async () => {
+  const result = await run(['--check'], { PW: PASSWORD, OSD_MCP_CONFIG: configPath });
 
   assert.equal(result.code, 0, result.stderr);
 });

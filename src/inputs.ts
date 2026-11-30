@@ -54,6 +54,7 @@ export const searchLogsInput = {
     .describe(
       'Lucene query_string, e.g. `timeout` or ' +
         '`log.level:ERROR AND kubernetes.namespace_name:payments`. ' +
+        'Write AND, OR and NOT in upper case, in lower case they are search words. ' +
         'Field names differ between clusters, get them from list_fields.',
     ),
   from: fromArg,

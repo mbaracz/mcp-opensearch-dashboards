@@ -17,14 +17,14 @@ const CONFIG = `
 name = "dev"
 url = "http://127.0.0.1:5601/"
 user = "admin"
-password_env = "LOUGGER_DEV_PASSWORD"
+password_env = "OSD_MCP_DEV_PASSWORD"
 
 [[source]]
 name = "prod"
 url = "https://dashboards.example"
 tenant = "private"
 user = "reader"
-password_env = "LOUGGER_PROD_PASSWORD"
+password_env = "OSD_MCP_PROD_PASSWORD"
 time_field = "timestamp"
 [source.fields]
 trace_id = ["requestId"]
@@ -94,19 +94,19 @@ test('config: mistakes are rejected with a message that names the problem', () =
     /query string/,
   );
   bad(CONFIG.replace('tenant = "private"', 'password = "hunter2"'), /use password_env/);
-  bad(CONFIG.replace('LOUGGER_PROD_PASSWORD', 'hunter2!'), /environment variable name/);
+  bad(CONFIG.replace('OSD_MCP_PROD_PASSWORD', 'hunter2!'), /environment variable name/);
   bad(CONFIG.replace('trace_id = ["requestId"]', 'trace_id = []'), /fields\.trace_id/);
 });
 
-const SHARED = { LOUGGER_USER: 'reader', LOUGGER_PASSWORD: 'secret' };
+const SHARED = { OSD_MCP_USER: 'reader', OSD_MCP_PASSWORD: 'secret' };
 
 test('config from the environment: named sources share the user and the password', () => {
   const config = configFromEnv({
     ...SHARED,
-    LOUGGER_SOURCES: 'dev=https://dev.example/, prod = https://prod.example\n',
-    LOUGGER_TENANT: 'private',
-    LOUGGER_ALLOW_SELF_SIGNED: 'true',
-    LOUGGER_TIMEOUT_MS: '5000',
+    OSD_MCP_SOURCES: 'dev=https://dev.example/, prod = https://prod.example\n',
+    OSD_MCP_TENANT: 'private',
+    OSD_MCP_ALLOW_SELF_SIGNED: 'true',
+    OSD_MCP_TIMEOUT_MS: '5000',
   });
 
   assert.deepEqual(
@@ -119,7 +119,7 @@ test('config from the environment: named sources share the user and the password
 
   for (const source of config?.sources ?? []) {
     assert.equal(source.user, 'reader');
-    assert.equal(source.password_env, 'LOUGGER_PASSWORD');
+    assert.equal(source.password_env, 'OSD_MCP_PASSWORD');
     assert.equal(source.tenant, 'private');
     assert.equal(source.allow_self_signed, true);
     assert.equal(source.timeout_ms, 5000);
@@ -128,7 +128,7 @@ test('config from the environment: named sources share the user and the password
 });
 
 test('config from the environment: a bare URL is a source called default', () => {
-  const config = configFromEnv({ ...SHARED, LOUGGER_SOURCES: 'https://dashboards.example/' });
+  const config = configFromEnv({ ...SHARED, OSD_MCP_SOURCES: 'https://dashboards.example/' });
 
   assert.deepEqual(
     config?.sources.map((source) => [source.name, source.url, source.tenant]),
@@ -146,11 +146,11 @@ test('an ECS document without a message has no message, not its log object', () 
 test('config from the environment: empty optional variables count as unset', () => {
   const config = configFromEnv({
     ...SHARED,
-    LOUGGER_SOURCES: 'https://dashboards.example/',
-    LOUGGER_TENANT: '',
-    LOUGGER_TIMEOUT_MS: '',
-    LOUGGER_ALLOW_SELF_SIGNED: '',
-    LOUGGER_TIME_FIELD: '',
+    OSD_MCP_SOURCES: 'https://dashboards.example/',
+    OSD_MCP_TENANT: '',
+    OSD_MCP_TIMEOUT_MS: '',
+    OSD_MCP_ALLOW_SELF_SIGNED: '',
+    OSD_MCP_TIME_FIELD: '',
   });
   const source = config?.sources[0];
 
@@ -160,61 +160,61 @@ test('config from the environment: empty optional variables count as unset', () 
   assert.equal(source?.time_field, '@timestamp');
 });
 
-test('config from the environment: absent without LOUGGER_SOURCES', () => {
+test('config from the environment: absent without OSD_MCP_SOURCES', () => {
   assert.equal(configFromEnv(SHARED), undefined);
-  assert.equal(configFromEnv({ LOUGGER_SOURCES: '' }), undefined);
-  assert.equal(configFromEnv({ LOUGGER_SOURCES: '  ' }), undefined);
+  assert.equal(configFromEnv({ OSD_MCP_SOURCES: '' }), undefined);
+  assert.equal(configFromEnv({ OSD_MCP_SOURCES: '  ' }), undefined);
 });
 
 test('config from the environment: mistakes name the variable', () => {
   const sources = 'dev=https://dev.example';
   const bad = (env: NodeJS.ProcessEnv, pattern: RegExp) =>
     assert.throws(
-      () => configFromEnv({ ...SHARED, LOUGGER_SOURCES: sources, ...env }),
+      () => configFromEnv({ ...SHARED, OSD_MCP_SOURCES: sources, ...env }),
       (e) => e instanceof ConfigError && pattern.test(e.message),
     );
 
   assert.throws(
-    () => configFromEnv({ LOUGGER_SOURCES: sources }),
-    /^Error: LOUGGER_USER is not set\nLOUGGER_PASSWORD is not set$/,
+    () => configFromEnv({ OSD_MCP_SOURCES: sources }),
+    /^Error: OSD_MCP_USER is not set\nOSD_MCP_PASSWORD is not set$/,
   );
   assert.throws(
-    () => configFromEnv({ LOUGGER_SOURCES: sources, LOUGGER_USER: 'reader' }),
-    /^Error: LOUGGER_PASSWORD is not set$/,
+    () => configFromEnv({ OSD_MCP_SOURCES: sources, OSD_MCP_USER: 'reader' }),
+    /^Error: OSD_MCP_PASSWORD is not set$/,
   );
-  bad({ LOUGGER_SOURCES: ' , ' }, /LOUGGER_SOURCES is empty/);
+  bad({ OSD_MCP_SOURCES: ' , ' }, /OSD_MCP_SOURCES is empty/);
   bad(
-    { LOUGGER_SOURCES: 'dev=https://a.example, dev=https://b.example' },
+    { OSD_MCP_SOURCES: 'dev=https://a.example, dev=https://b.example' },
     /the name 'dev' is used twice/,
   );
   bad(
-    { LOUGGER_SOURCES: 'https://a.example, https://b.example' },
+    { OSD_MCP_SOURCES: 'https://a.example, https://b.example' },
     /the name 'default' is used twice/,
   );
-  bad({ LOUGGER_SOURCES: 'dev=https://a.example, prod=not-a-url' }, /LOUGGER_SOURCES entry 2/);
+  bad({ OSD_MCP_SOURCES: 'dev=https://a.example, prod=not-a-url' }, /OSD_MCP_SOURCES entry 2/);
   bad(
-    { LOUGGER_SOURCES: 'dev=https://bob:pw@a.example' },
-    /LOUGGER_SOURCES entry 1.*user name or password/,
+    { OSD_MCP_SOURCES: 'dev=https://bob:pw@a.example' },
+    /OSD_MCP_SOURCES entry 1.*user name or password/,
   );
-  bad({ LOUGGER_ALLOW_SELF_SIGNED: 'yes' }, /LOUGGER_ALLOW_SELF_SIGNED/);
-  bad({ LOUGGER_TIMEOUT_MS: 'soon' }, /LOUGGER_TIMEOUT_MS/);
-  bad({ LOUGGER_TENANT: 'admin' }, /LOUGGER_TENANT/);
+  bad({ OSD_MCP_ALLOW_SELF_SIGNED: 'yes' }, /OSD_MCP_ALLOW_SELF_SIGNED/);
+  bad({ OSD_MCP_TIMEOUT_MS: 'soon' }, /OSD_MCP_TIMEOUT_MS/);
+  bad({ OSD_MCP_TENANT: 'admin' }, /OSD_MCP_TENANT/);
 
   // One wrong shared variable is reported once, however many sources there are.
-  const twoSources = { LOUGGER_SOURCES: 'a=https://a.example, b=https://b.example' };
+  const twoSources = { OSD_MCP_SOURCES: 'a=https://a.example, b=https://b.example' };
   assert.throws(
-    () => configFromEnv({ ...SHARED, ...twoSources, LOUGGER_TENANT: 'admin' }),
-    (e) => (e as Error).message.match(/LOUGGER_TENANT/g)?.length === 1,
+    () => configFromEnv({ ...SHARED, ...twoSources, OSD_MCP_TENANT: 'admin' }),
+    (e) => (e as Error).message.match(/OSD_MCP_TENANT/g)?.length === 1,
   );
 });
 
-test('config path: flag default follows LOUGGER_CONFIG, then XDG_CONFIG_HOME', () => {
-  assert.equal(defaultConfigPath({ LOUGGER_CONFIG: '/x/c.toml' }), '/x/c.toml');
+test('config path: flag default follows OSD_MCP_CONFIG, then XDG_CONFIG_HOME', () => {
+  assert.equal(defaultConfigPath({ OSD_MCP_CONFIG: '/x/c.toml' }), '/x/c.toml');
   assert.match(
     defaultConfigPath({ XDG_CONFIG_HOME: '/xdg' }),
-    /^[\\/]xdg[\\/]lougger[\\/]config\.toml$/,
+    /^[\\/]xdg[\\/]mcp-opensearch-dashboards[\\/]config\.toml$/,
   );
-  assert.match(defaultConfigPath({}), /\.config[\\/]lougger[\\/]config\.toml$/);
+  assert.match(defaultConfigPath({}), /\.config[\\/]mcp-opensearch-dashboards[\\/]config\.toml$/);
 });
 
 const SEARCH: Search = { pattern: 'logs-*', must: [], size: 2, oldestFirst: false };

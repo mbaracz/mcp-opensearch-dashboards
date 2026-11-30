@@ -9,7 +9,7 @@ const FIELDS_PATH = '/api/index_patterns/_fields_for_wildcard';
 
 export type Field = { name: string; type: string };
 
-/** The calls lougger makes to one Dashboards instance. All of them only read. */
+/** The calls mcp-opensearch-dashboards makes to one Dashboards instance. All of them only read. */
 export class Dashboards {
   readonly source: Source;
   readonly #session: Session;
@@ -19,7 +19,9 @@ export class Dashboards {
     this.#session = new Session(source, env);
   }
 
-  /** Fields of the indices behind a pattern, as Dashboards lists them for Discover. */
+  /**
+   * Fields of the indices behind a pattern, as Dashboards lists them for Discover.
+   */
   async fields(pattern: string, signal?: AbortSignal): Promise<Field[]> {
     const path = `${FIELDS_PATH}?pattern=${encodeURIComponent(pattern)}`;
     const body = (await this.#session.request('Reading fields', path, {

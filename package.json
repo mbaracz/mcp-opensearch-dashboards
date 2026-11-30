@@ -1,20 +1,30 @@
 {
-  "name": "lougger",
+  "name": "mcp-opensearch-dashboards",
   "version": "0.1.0",
   "description": "MCP server that lets AI agents read application logs from OpenSearch Dashboards and follow a trace across Kubernetes namespaces and apps",
   "keywords": [
     "mcp",
+    "mcp-server",
     "model-context-protocol",
     "opensearch",
+    "opensearch-dashboards",
     "logs",
+    "log-search",
     "tracing",
+    "observability",
     "kubernetes"
   ],
   "author": "mbaracz",
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/mbaracz/mcp-opensearch-dashboards.git"
+  },
+  "homepage": "https://github.com/mbaracz/mcp-opensearch-dashboards#readme",
+  "bugs": "https://github.com/mbaracz/mcp-opensearch-dashboards/issues",
   "type": "module",
   "bin": {
-    "lougger": "dist/cli.js"
+    "mcp-opensearch-dashboards": "dist/cli.js"
   },
   "files": [
     "dist",
