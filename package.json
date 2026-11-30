@@ -12,6 +12,12 @@
   ],
   "author": "mbaracz",
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/mbaracz/mcp-opensearch-dashboards.git"
+  },
+  "homepage": "https://github.com/mbaracz/mcp-opensearch-dashboards#readme",
+  "bugs": "https://github.com/mbaracz/mcp-opensearch-dashboards/issues",
   "type": "module",
   "bin": {
     "mcp-opensearch-dashboards": "dist/cli.js"
