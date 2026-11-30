@@ -1,6 +1,6 @@
 {
   "name": "mcp-opensearch-dashboards",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "mcpName": "io.github.mbaracz/mcp-opensearch-dashboards",
   "description": "MCP server that lets AI agents read application logs from OpenSearch Dashboards and follow a trace across Kubernetes namespaces and apps",
   "keywords": [
