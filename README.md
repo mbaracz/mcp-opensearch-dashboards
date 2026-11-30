@@ -1,5 +1,8 @@
 # mcp-opensearch-dashboards
 
+[![npm version](https://img.shields.io/npm/v/mcp-opensearch-dashboards)](https://www.npmjs.com/package/mcp-opensearch-dashboards)
+[![mcp-opensearch-dashboards MCP server](https://glama.ai/mcp/servers/mbaracz/mcp-opensearch-dashboards/badges/score.svg)](https://glama.ai/mcp/servers/mbaracz/mcp-opensearch-dashboards)
+
 MCP server for OpenSearch Dashboards: an AI agent searches your logs and pulls one trace grouped by Kubernetes namespace and app, so it can tell which service broke a request.
 It needs only the Dashboards URL, a user name and a password, so it also works where the OpenSearch API is closed.
 
@@ -86,7 +89,7 @@ patterns and runs one search on the first of them.
 
 ```sh
 OSD_MCP_SOURCES='https://dashboards.example.com/' OSD_MCP_USER='mcp-reader' \
-  OSD_MCP_PASSWORD='your password' npx mcp-opensearch-dashboards --check
+  OSD_MCP_PASSWORD='your password' npx -y mcp-opensearch-dashboards --check
 ```
 
 Without a cluster at hand, the [local demo](examples/demo) starts OpenSearch and Dashboards with
