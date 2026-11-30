@@ -558,6 +558,17 @@ test('a missing password variable is named in the error', async () => {
   assert.match(result.text, /set the password in the environment variable PW/);
 });
 
+test('an unresolved ${VAR} placeholder is not sent as a password', async () => {
+  const { call } = await connect({ env: { PW: '${OSD_MCP_PASSWORD}' } });
+  const attemptsBefore = fake.loginAttempts;
+
+  const result = await call('list_index_patterns', { source: 'dev' });
+
+  assert.ok(result.error);
+  assert.match(result.text, /PW holds an unresolved placeholder/);
+  assert.equal(fake.loginAttempts, attemptsBefore);
+});
+
 test('a wrong password is reported, and a corrected one works without a restart', async () => {
   const env: NodeJS.ProcessEnv = { PW: 'wrong' };
   const { call } = await connect({ env });

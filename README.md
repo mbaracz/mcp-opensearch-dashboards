@@ -53,7 +53,7 @@ setup can live in the client's MCP config: the Dashboards URLs, one user and one
 
 Put this in `.mcp.json` at the root of your project. The password comes from the environment Claude
 Code runs in, so export `OSD_MCP_PASSWORD` before you start `claude`. When it is not set, Claude
-Code passes the text `${OSD_MCP_PASSWORD}` on as the password and the login fails.
+Code passes the text `${OSD_MCP_PASSWORD}` on instead, and the server refuses to log in with it.
 
 ```json
 {

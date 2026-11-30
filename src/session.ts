@@ -142,6 +142,15 @@ export class Session {
       );
     }
 
+    // A client that cannot resolve ${VAR} passes the text on. Sent as a password, it would
+    // fail a login on every start.
+    if (/^\$\{.*}$/.test(password)) {
+      throw new DashboardsError(
+        `Source '${name}': ${password_env} holds an unresolved placeholder, not a password. ` +
+          'Set the variable it refers to and restart your MCP client.',
+      );
+    }
+
     // Sending a rejected password again with every tool call could lock the account.
     if (password === this.#rejectedPassword) {
       throw new DashboardsError(
