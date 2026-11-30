@@ -1,0 +1,50 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.mbaracz/mcp-opensearch-dashboards",
+  "title": "OpenSearch Dashboards logs",
+  "description": "Search logs in OpenSearch Dashboards and follow one trace across Kubernetes namespaces and apps.",
+  "repository": {
+    "url": "https://github.com/mbaracz/mcp-opensearch-dashboards",
+    "source": "github"
+  },
+  "version": "0.1.0",
+  "packages": [
+    {
+      "registryType": "npm",
+      "identifier": "mcp-opensearch-dashboards",
+      "version": "0.1.0",
+      "transport": {
+        "type": "stdio"
+      },
+      "environmentVariables": [
+        {
+          "name": "OSD_MCP_SOURCES",
+          "description": "OpenSearch Dashboards URL, or name=url pairs separated by commas",
+          "isRequired": true,
+          "format": "string",
+          "placeholder": "https://dashboards.example.com/"
+        },
+        {
+          "name": "OSD_MCP_USER",
+          "description": "Dashboards user name, best an account that can only read the log indices",
+          "isRequired": true,
+          "format": "string"
+        },
+        {
+          "name": "OSD_MCP_PASSWORD",
+          "description": "Dashboards password",
+          "isRequired": true,
+          "isSecret": true,
+          "format": "string"
+        },
+        {
+          "name": "OSD_MCP_TENANT",
+          "description": "Dashboards tenant",
+          "format": "string",
+          "choices": ["global", "private"],
+          "default": "global"
+        }
+      ]
+    }
+  ]
+}
