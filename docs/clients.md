@@ -3,7 +3,8 @@
 Every client starts the server with `npx -y mcp-opensearch-dashboards` and passes the settings as
 environment variables. The [README](../README.md#configuration) lists them all.
 
-Tested with Claude Code and VS Code. The setups below follow each client's documentation as of November 2026.
+Tested with Claude Code and VS Code. The other setups follow each client's documentation as of
+November 2026.
 
 Clients differ most in where the password comes from, so each section says it.
 

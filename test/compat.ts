@@ -40,11 +40,14 @@ function stackEnv(spec: string): Env {
   const [major = 0, minor = 0] = opensearch.split('.').map(Number);
   // Before 2.12 the admin password is always "admin" and the variable is ignored.
   const fixedPassword = major < 2 || (major === 2 && minor < 12);
+  // The Java bundled with 2.0 to 2.3 fails to read cgroup v2 limits and does not start.
+  const oldJava = major === 2 && minor <= 3;
 
   return {
     OPENSEARCH_VERSION: opensearch,
     DASHBOARDS_VERSION: dashboards,
     ...(fixedPassword ? { OPENSEARCH_INITIAL_ADMIN_PASSWORD: 'admin' } : {}),
+    ...(oldJava ? { OPENSEARCH_JAVA_OPTS: '-Xms512m -Xmx512m -XX:-UseContainerSupport' } : {}),
   };
 }
 
