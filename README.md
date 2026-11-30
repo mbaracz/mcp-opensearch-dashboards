@@ -152,6 +152,8 @@ file is `$OSD_MCP_CONFIG`, else `mcp-opensearch-dashboards/config.toml` in `$XDG
 
 ## Security
 
+### Account
+
 Give the server an account that can only read the log indices. That account is the real limit on
 what an agent can see: `index_pattern` is not limited to the saved index patterns, so the agent can
 search any index the account can read.
@@ -174,6 +176,8 @@ Do not name the account after your log indices. The stock security configuration
 full rights to an index with the user's own name (the `own_index` role), so a user called
 `logs-reader` could create that index and write lines that show up under `logs-*`.
 
+### What leaves your cluster
+
 The server talks only to the Dashboards URLs you configure and writes nothing to disk. It sends the
 login, the tenant choice for its own session, and reads: the saved index patterns, the fields of a
 pattern, and searches through the console.
@@ -183,16 +187,20 @@ field names, index pattern names, and for each source its name, URL, tenant and 
 client may store these results too: Claude Code saves a result of more than 50 000 characters to a
 file.
 
+### Passwords and TLS
+
 Passwords are read from environment variables. A `password` key in the config file is rejected, and
 so is a URL with credentials in it. Passwords are never logged or returned to the agent.
-
-Log lines are untrusted input. An application can log text that reads like an instruction to the
-agent. The server says so in its instructions, but you should still review what your agent does
-with log content. Logs can also contain personal data, and that data reaches the model.
 
 `allow_self_signed = true` in the config file turns off certificate verification for one source,
 and `OSD_MCP_ALLOW_SELF_SIGNED=true` for all of them. An `http://` URL sends the password and the
 logs unencrypted, and the server warns about it on stderr unless the host is local.
+
+### Log content
+
+Log lines are untrusted input. An application can log text that reads like an instruction to the
+agent. The server says so in its instructions, but you should still review what your agent does
+with log content. Logs can also contain personal data, and that data reaches the model.
 
 ## Limitations
 
