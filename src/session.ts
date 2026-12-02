@@ -1,6 +1,6 @@
 import { Agent, EnvHttpProxyAgent, fetch, type Dispatcher, type Response } from 'undici';
 import type { Source } from './config.ts';
-import { DashboardsError } from './errors.ts';
+import { DashboardsError, NotFoundError } from './errors.ts';
 
 const LOGIN_PATH = '/auth/login';
 const TENANT_PATH = '/api/v1/multitenancy/tenant';
@@ -97,7 +97,7 @@ export class Session {
 
       if (res.status === 404 && call.notFound) {
         await res.body?.cancel();
-        throw new DashboardsError(call.notFound);
+        throw new NotFoundError(call.notFound);
       }
 
       if (!res.ok) {

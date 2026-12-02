@@ -45,6 +45,8 @@ export type Page = {
   next?: Cursor;
   /** Why the hits may not be all there is, when the cluster answered only in part. */
   incomplete?: string;
+  /** The aggregations of a search that asked for them, as they came back. */
+  aggregations?: unknown;
 };
 
 export function timeRange(field: string, from?: string, to?: string): unknown[] {
@@ -116,6 +118,7 @@ const searchResponseSchema = z.object({
       ),
     })
     .optional(),
+  aggregations: z.unknown().optional(),
 });
 
 const msearchSchema = z.object({ responses: z.array(searchResponseSchema) });
@@ -178,6 +181,10 @@ export function parsePage(body: unknown, mapping: LineMapping, pattern: string):
     total: response.hits.total?.value ?? 0,
     hits: response.hits.hits.map((rawHit) => toHit(rawHit, mapping)),
   };
+
+  if (response.aggregations !== undefined) {
+    page.aggregations = response.aggregations;
+  }
 
   const incomplete = whyIncomplete(response);
   if (incomplete) {

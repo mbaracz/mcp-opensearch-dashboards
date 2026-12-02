@@ -10,6 +10,7 @@ import {
   type Search,
 } from '../src/search.ts';
 import { DEFAULT_FIELDS, getField, resolveField } from '../src/fields.ts';
+import { countableField, MAX_VALUE, parseSummary, summaryAggs } from '../src/summary.ts';
 import { groupTrace, MAX_MESSAGE, toLine } from '../src/trace.ts';
 
 const CONFIG = `
@@ -438,4 +439,88 @@ test('the raw document is included only on request', () => {
 
   assert.equal('source' in toLine(plain), false);
   assert.deepEqual(toLine(plain, true).source, { raw: 'a' });
+});
+
+test('countable field: the name, its keyword subfield, or none', () => {
+  const fields = [
+    { name: 'app', type: 'string', countable: true, partlyText: false },
+    { name: 'level', type: 'string', countable: false, partlyText: false },
+    { name: 'level.keyword', type: 'string', countable: true, partlyText: false },
+    { name: 'message', type: 'string', countable: false, partlyText: false },
+  ];
+
+  assert.equal(countableField(fields, 'app'), 'app');
+  assert.equal(countableField(fields, 'level'), 'level.keyword');
+  assert.equal(countableField(fields, 'message'), undefined);
+  assert.equal(countableField(fields, 'absent'), undefined);
+});
+
+test('summary aggregations: no time aggregations without a date field', () => {
+  assert.deepEqual(Object.keys(summaryAggs(undefined, ['app'])), ['top0', 'without0']);
+  assert.deepEqual(Object.keys(summaryAggs('@timestamp', [])), ['first', 'last', 'histogram']);
+});
+
+test('summary: numbers stay numbers, dates and booleans come as the cluster prints them', () => {
+  const summary = parseSummary(
+    {
+      first: { value: 1, value_as_string: '2026-11-25T10:00:00.000Z' },
+      last: { value: null },
+      histogram: { interval: '5m', buckets: [{ key: 1795600800000, doc_count: 3 }] },
+      top0: {
+        doc_count_error_upper_bound: 0,
+        sum_other_doc_count: 7,
+        buckets: [
+          { key: 500, doc_count: 2 },
+          { key: 1, key_as_string: 'true', doc_count: 1 },
+        ],
+      },
+      without0: { doc_count: 4 },
+    },
+    ['status'],
+  );
+
+  assert.deepEqual(summary, {
+    first: '2026-11-25T10:00:00.000Z',
+    last: undefined,
+    histogram: { interval: '5m', counts: [{ time: '2026-11-25T10:00:00.000Z', count: 3 }] },
+    top: [
+      {
+        field: 'status',
+        values: [
+          { value: 500, count: 2 },
+          { value: 'true', count: 1 },
+        ],
+        other: 7,
+        missing: 4,
+      },
+    ],
+  });
+});
+
+test('summary: a long value is cut much shorter than a message', () => {
+  const long = 'x'.repeat(MAX_VALUE + 50);
+  const aggregations = {
+    top0: { buckets: [{ key: long, doc_count: 1 }] },
+    without0: { doc_count: 0 },
+  };
+
+  const [top] = parseSummary(aggregations, ['url']).top;
+  assert.equal(top!.values[0]!.value, `${'x'.repeat(MAX_VALUE)} ...[truncated]`);
+});
+
+test('summary: an aggregation that is missing or misshapen is an error, not an empty list', () => {
+  const unexpected = /unexpected response \(aggregations\)/;
+
+  assert.throws(() => parseSummary({}, ['app']), unexpected);
+  assert.throws(
+    () => parseSummary({ top0: { buckets: 'x' }, without0: { doc_count: 0 } }, ['app']),
+    unexpected,
+  );
+  assert.throws(() => parseSummary({ histogram: { buckets: [{ key: 'x' }] } }, []), unexpected);
+  assert.deepEqual(parseSummary(undefined, []), {
+    first: undefined,
+    last: undefined,
+    histogram: undefined,
+    top: [],
+  });
 });

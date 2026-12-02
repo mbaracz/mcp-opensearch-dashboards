@@ -24,6 +24,14 @@ export type FakeDashboards = {
   rejectionDelaysMs: number[];
   /** Shards reported as failed by every search. */
   failedShards: number;
+  /** The doc_count_error_upper_bound of every terms aggregation. */
+  countError: number;
+  /** Answers searches as a cluster that ran out of time does, with what it had. */
+  timedOut: boolean;
+  /** How often the field list of a pattern was read. */
+  fieldReads: number;
+  /** Answers the field list, and nothing else, with a server error. */
+  failFields: boolean;
   /** Answers searches with a sort value that is not a timestamp. */
   textSortValues: boolean;
   /** Answers searches with the sort value of a document that lacks the time field. */
@@ -37,16 +45,43 @@ export type FakeDashboards = {
 
 export const PASSWORD = 's3cret';
 export const EMPTY_PATTERN = 'missing-*';
+/** Search reads it, but Dashboards refuses its field list, because one part matches no index. */
+export const PARTLY_EMPTY_PATTERN = 'logs-*,missing-*';
 
-const FIELDS = [
-  ['trace.id', 'string'],
-  ['@timestamp', 'date'],
-  ['log.level', 'string'],
-  ['message', 'string'],
-  ['kubernetes.namespace_name', 'string'],
-  ['kubernetes.labels.app', 'string'],
-  ['http.response.status_code', 'number'],
+// [name, type, types in the indices]. The namespace is analysed text with a .keyword
+// subfield, as dynamic mapping makes it. mixed.level is a keyword in one index and
+// such a text field in another, and severity a keyword in one and a number in another.
+// trace.id comes without its types, as from a Dashboards that does not send them.
+// level is a second place for the level, as an index of another shipper has it.
+const FIELDS: [string, string, string[] | undefined][] = [
+  ['trace.id', 'string', undefined],
+  ['@timestamp', 'date', ['date']],
+  ['log.level', 'string', ['keyword']],
+  ['message', 'string', ['text']],
+  ['kubernetes.namespace_name', 'string', ['text']],
+  ['kubernetes.namespace_name.keyword', 'string', ['keyword']],
+  ['kubernetes.labels.app', 'string', ['keyword']],
+  ['http.response.status_code', 'number', ['long']],
+  ['mixed.level', 'string', ['keyword', 'text']],
+  ['mixed.level.keyword', 'string', ['keyword']],
+  ['severity', 'conflict', ['keyword', 'long']],
+  ['level', 'string', ['keyword']],
+  ['client.geo.location', 'geo_point', ['geo_point']],
+  ['host.name', 'string', ['keyword']],
+  ['items.sku', 'string', ['keyword']],
+  ['event.created', 'date', ['date']],
 ];
+
+// A keyword inside a nested object, which only a nested aggregation can read.
+const NESTED = ['items.sku'];
+
+// A keyword field mapped with doc_values off, which no aggregation can read.
+const NOT_AGGREGATABLE = ['host.name'];
+
+const isMixed = (field: string) =>
+  esTypesOf(field).includes('text') && esTypesOf(field).includes('keyword');
+const inKeywordIndex = (source: Doc) => source.mixed?.index === 'keyword';
+const esTypesOf = (field: string) => FIELDS.find(([name]) => name === field)?.[2] ?? [];
 
 const fixture = (name: string) => readFileSync(new URL(`./fixtures/${name}`, import.meta.url));
 
@@ -67,6 +102,10 @@ export async function startFakeDashboards(
     delayMs: 0,
     rejectionDelaysMs: [],
     failedShards: 0,
+    countError: 0,
+    timedOut: false,
+    fieldReads: 0,
+    failFields: false,
     textSortValues: false,
     sentinelSortValues: false,
     stallBody: false,
@@ -145,12 +184,26 @@ export async function startFakeDashboards(
 
     if (path === '/api/index_patterns/_fields_for_wildcard') {
       const pattern = new URL(req.url ?? '', 'http://fake').searchParams.get('pattern');
-      if (pattern === EMPTY_PATTERN) {
+      fake.fieldReads++;
+      if (fake.failFields) {
+        return send(500, { message: 'An internal server error occurred.' });
+      }
+      if (pattern === EMPTY_PATTERN || pattern === PARTLY_EMPTY_PATTERN) {
         return send(404, { message: 'No indices match pattern' });
       }
 
       return send(200, {
-        fields: FIELDS.map(([name, type]) => ({ name, type, searchable: true })),
+        // Like Dashboards: aggregatable when one index can aggregate the field.
+        fields: FIELDS.map(([name, type, esTypes]) => ({
+          name,
+          type,
+          esTypes,
+          searchable: true,
+          ...(NESTED.includes(name) ? { subType: { nested: { path: 'items' } } } : {}),
+          aggregatable:
+            !NOT_AGGREGATABLE.includes(name) &&
+            (!esTypes || esTypes.some((esType) => esType !== 'text')),
+        })),
       });
     }
 
@@ -202,6 +255,10 @@ export async function startFakeDashboards(
  * Evaluates the parts of a search that the server's paging and trace lookup rely on:
  * epoch_millis ranges, match_phrase, must_not ids, sort order and size.
  * query_string and date-math ranges are recorded but match everything.
+ * Aggregations: min, max, terms, missing, and auto_date_histogram in one-minute
+ * buckets. Like a cluster, they fail on a field of the wrong type. A document with
+ * `mixed.index: "keyword"` lives in the index that maps mixed.level as a keyword,
+ * so it has no mixed.level.keyword.
  */
 function search(fake: FakeDashboards, index: string, body: Doc): Doc {
   if (fake.searchError) {
@@ -212,18 +269,50 @@ function search(fake: FakeDashboards, index: string, body: Doc): Doc {
     return { _shards: { total: 0 }, hits: { total: { value: 0 }, hits: [] }, status: 200 };
   }
 
-  const timeField = Object.keys(body.sort[0])[0]!;
-  const ascending = body.sort[0][timeField].order === 'asc';
+  // A search that asks for no lines is one for counts, with or without aggregations.
+  const countsOnly = body.size === 0;
+  const timeField = countsOnly
+    ? (body.aggs?.first?.min.field ?? '@timestamp')
+    : Object.keys(body.sort[0])[0]!;
   const millis = (doc: StoredDoc) => Date.parse(doc._source[timeField]);
 
   const excluded = new Set<string>(
-    body.query.bool.must_not.flatMap((clause: Doc) => clause.ids?.values ?? []),
+    (body.query.bool.must_not ?? []).flatMap((clause: Doc) => clause.ids?.values ?? []),
   );
 
-  const matching = fake.docs
+  const filtered = fake.docs
     .filter((doc) => !excluded.has(doc._id))
-    .filter((doc) => body.query.bool.must.every((clause: Doc) => matches(doc, clause, millis(doc))))
-    .sort((a, b) => (ascending ? millis(a) - millis(b) : millis(b) - millis(a)));
+    .filter((doc) =>
+      body.query.bool.must.every((clause: Doc) => matches(doc, clause, millis(doc))),
+    );
+
+  const shards = {
+    total: 3,
+    failed: fake.failedShards,
+    failures: fake.failedShards ? [{ reason: { reason: 'failed to create query' } }] : [],
+  };
+
+  if (countsOnly) {
+    const sources = filtered.map((doc) => doc._source);
+    const aggregations = aggregate(fake, sources, body.aggs ?? {}, millis);
+
+    if (typeof aggregations === 'string') {
+      return { error: { reason: aggregations }, status: 400 };
+    }
+
+    return {
+      timed_out: fake.timedOut,
+      _shards: shards,
+      hits: { total: { value: filtered.length, relation: 'eq' }, hits: [] },
+      aggregations,
+      status: 200,
+    };
+  }
+
+  const ascending = body.sort[0][timeField].order === 'asc';
+  const matching = filtered.sort((a, b) =>
+    ascending ? millis(a) - millis(b) : millis(b) - millis(a),
+  );
 
   const hits = matching.slice(0, body.size).map((doc) => ({
     _index: 'logs-2026.11.25',
@@ -233,15 +322,148 @@ function search(fake: FakeDashboards, index: string, body: Doc): Doc {
   }));
 
   return {
-    _shards: {
-      total: 3,
-      failed: fake.failedShards,
-      failures: fake.failedShards ? [{ reason: { reason: 'failed to create query' } }] : [],
-    },
+    _shards: shards,
     hits: { total: { value: matching.length, relation: 'eq' }, hits },
     status: 200,
   };
 }
+
+/**
+ * The aggregations, or the reason why the cluster refuses one of them.
+ */
+function aggregate(
+  fake: FakeDashboards,
+  sources: Doc[],
+  aggs: Doc,
+  millis: (doc: StoredDoc) => number,
+): Doc | string {
+  // A document without the time field is in no time aggregation.
+  const times = sources
+    .map((source) => millis({ _id: '', _source: source }))
+    .filter((time) => !Number.isNaN(time));
+
+  const result: Doc = {};
+
+  for (const [name, agg] of Object.entries(aggs) as [string, Doc][]) {
+    const refusal = whyRefused(agg);
+    if (refusal) {
+      return refusal;
+    }
+
+    if (agg.missing) {
+      result[name] = missing(sources, agg.missing.field);
+    } else if (agg.min) {
+      result[name] = timeValue(times, Math.min);
+    } else if (agg.max) {
+      result[name] = timeValue(times, Math.max);
+    } else if (agg.auto_date_histogram) {
+      result[name] = histogram(times);
+    } else if (agg.terms) {
+      result[name] = terms(fake, sources, agg.terms);
+    }
+  }
+
+  return result;
+}
+
+/**
+ * The error of a cluster for an aggregation on a field of the wrong type.
+ */
+function whyRefused(agg: Doc): string | undefined {
+  const kind = Object.keys(agg)[0]!;
+  const { field } = agg[kind] as { field: string };
+  const esTypes = esTypesOf(field);
+
+  const needsDate = !agg.terms && !agg.missing;
+  if (needsDate && esTypes.some((esType) => esType !== 'date')) {
+    return `Field [${field}] of type [${esTypes[0]}] is not supported for aggregation [${kind}]`;
+  }
+
+  if (agg.terms && esTypes.includes('long') && esTypes.length > 1) {
+    return `Failed to reduce: field [${field}] has the types [${esTypes.join(', ')}]`;
+  }
+
+  if (agg.terms && (esTypes.includes('geo_point') || NOT_AGGREGATABLE.includes(field))) {
+    return `Field [${field}] cannot be aggregated by terms`;
+  }
+
+  if (esTypes.includes('text')) {
+    return (
+      'Text fields are not optimised for operations that require per-document field data. ' +
+      `Use a keyword field instead of [${field}].`
+    );
+  }
+
+  return undefined;
+}
+
+/**
+ * The value a field has for counting. A .keyword subfield has the value of its parent.
+ */
+function valueOf(source: Doc, field: string): unknown {
+  const parent = field.replace(/\.keyword$/, '');
+  const isSubfield = parent !== field;
+
+  if (isSubfield && isMixed(parent) && inKeywordIndex(source)) {
+    return undefined;
+  }
+
+  return parent.split('.').reduce((node: any, key) => node?.[key], source);
+}
+
+function missing(sources: Doc[], field: string): Doc {
+  const without = sources.filter((source) => valueOf(source, field) === undefined);
+
+  return { doc_count: without.length };
+}
+
+function timeValue(times: number[], pick: (...values: number[]) => number): Doc {
+  if (times.length === 0) {
+    return { value: null };
+  }
+
+  const value = pick(...times);
+
+  return { value, value_as_string: iso(value) };
+}
+
+function histogram(times: number[]): Doc {
+  const counts = new Map<number, number>();
+
+  for (const time of times) {
+    const minute = Math.floor(time / 60_000) * 60_000;
+    counts.set(minute, (counts.get(minute) ?? 0) + 1);
+  }
+
+  const buckets = [...counts.entries()]
+    .sort(([earlier], [later]) => earlier - later)
+    .map(([key, doc_count]) => ({ key_as_string: iso(key), key, doc_count }));
+
+  return { buckets, interval: '1m' };
+}
+
+function terms(fake: FakeDashboards, sources: Doc[], request: Doc): Doc {
+  const counts = new Map<unknown, number>();
+
+  for (const source of sources) {
+    const value = valueOf(source, request.field);
+    if (value !== undefined) {
+      counts.set(value, (counts.get(value) ?? 0) + 1);
+    }
+  }
+
+  const mostCommonFirst = [...counts.entries()].sort(([, a], [, b]) => b - a);
+  const kept = mostCommonFirst.slice(0, request.size);
+  const rest = mostCommonFirst.slice(request.size);
+
+  return {
+    doc_count_error_upper_bound: fake.countError,
+    sum_other_doc_count: rest.reduce((sum, [, count]) => sum + count, 0),
+    buckets: kept.map(([key, doc_count]) => ({ key, doc_count })),
+  };
+}
+
+const iso = (millis: number) => new Date(millis).toISOString();
 
 function sortValue(fake: FakeDashboards, millis: number): unknown {
   if (fake.textSortValues) {
