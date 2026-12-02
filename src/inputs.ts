@@ -36,6 +36,16 @@ const cursorArg = z
   .optional()
   .describe('next_cursor of the previous result. Keep the other arguments as they were.');
 
+const queryArg = z
+  .string()
+  .optional()
+  .describe(
+    'Lucene query_string, e.g. `timeout` or ' +
+      '`log.level:ERROR AND kubernetes.namespace_name:payments`. ' +
+      'Write AND, OR and NOT in upper case, in lower case they are search words. ' +
+      'Field names differ between clusters, get them from list_fields.',
+  );
+
 export const listFieldsInput = {
   source: sourceArg,
   index_pattern: indexPatternArg,
@@ -48,15 +58,7 @@ export const listFieldsInput = {
 export const searchLogsInput = {
   source: sourceArg,
   index_pattern: indexPatternArg,
-  query: z
-    .string()
-    .optional()
-    .describe(
-      'Lucene query_string, e.g. `timeout` or ' +
-        '`log.level:ERROR AND kubernetes.namespace_name:payments`. ' +
-        'Write AND, OR and NOT in upper case, in lower case they are search words. ' +
-        'Field names differ between clusters, get them from list_fields.',
-    ),
+  query: queryArg,
   from: fromArg,
   to: toArg,
   limit: limitArg(DEFAULT_SEARCH),
@@ -79,7 +81,31 @@ export const getTraceInput = {
   cursor: cursorArg,
 };
 
+const MAX_TOP_FIELDS = 10;
+
+export const summarizeLogsInput = {
+  source: sourceArg,
+  index_pattern: indexPatternArg,
+  query: queryArg,
+  from: fromArg,
+  to: toArg,
+  top_fields: z
+    .array(z.string().trim().min(1).max(256))
+    .min(1)
+    .max(MAX_TOP_FIELDS)
+    .optional()
+    .describe(
+      'Fields to list the most common values of instead of level, namespace and app, ' +
+        'e.g. ["http.response.status_code"]. Names come from list_fields, ' +
+        'and the note of the result names a field that cannot be counted. Text is ' +
+        'counted through its .keyword subfield, without values too long for that. A field ' +
+        'with very many values, such as a trace id, is expensive to count. A whole ' +
+        'number above 2^53 comes back rounded.',
+    ),
+};
+
 type Args<Shape extends z.ZodRawShape> = z.infer<z.ZodObject<Shape>>;
 export type ListFieldsArgs = Args<typeof listFieldsInput>;
 export type SearchLogsArgs = Args<typeof searchLogsInput>;
+export type SummarizeLogsArgs = Args<typeof summarizeLogsInput>;
 export type GetTraceArgs = Args<typeof getTraceInput>;

@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { after, before, beforeEach, test } from 'node:test';
+import { after, before, beforeEach, mock, test } from 'node:test';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { parseConfig } from '../src/config.ts';
@@ -8,6 +8,7 @@ import { createServer } from '../src/server.ts';
 import { startForwardProxy } from './forward-proxy.ts';
 import {
   EMPTY_PATTERN,
+  PARTLY_EMPTY_PATTERN,
   PASSWORD,
   startFakeDashboards,
   type FakeDashboards,
@@ -39,6 +40,9 @@ beforeEach(() => {
   fake.delayMs = 0;
   fake.rejectionDelaysMs = [];
   fake.failedShards = 0;
+  fake.countError = 0;
+  fake.timedOut = false;
+  fake.failFields = false;
   fake.textSortValues = false;
   fake.sentinelSortValues = false;
   fake.stallBody = false;
@@ -101,7 +105,7 @@ function doc(
   };
 }
 
-test('the server introduces itself and lists five read-only tools', async () => {
+test('the server introduces itself and lists six read-only tools', async () => {
   const { client } = await connect();
 
   assert.deepEqual(client.getServerVersion(), {
@@ -118,6 +122,7 @@ test('the server introduces itself and lists five read-only tools', async () => 
     'list_index_patterns',
     'list_sources',
     'search_logs',
+    'summarize_logs',
   ]);
 
   for (const tool of tools) {
@@ -168,8 +173,11 @@ test('list_fields names the raw field behind each part of a log line', async () 
     namespace: 'kubernetes.namespace_name',
     app: 'kubernetes.labels.app',
   });
-  assert.equal(result.total, 7);
-  assert.deepEqual(result.fields[0], { name: '@timestamp', type: 'date' });
+  assert.equal(result.total, 16);
+  assert.deepEqual(result.fields.slice(0, 2), [
+    { name: '@timestamp', type: 'date' },
+    { name: 'client.geo.location', type: 'geo_point' },
+  ]);
 });
 
 test('list_fields can narrow the list by a part of the name', async () => {
@@ -178,7 +186,7 @@ test('list_fields can narrow the list by a part of the name', async () => {
 
   assert.deepEqual(
     result.fields.map((field: { name: string }) => field.name),
-    ['kubernetes.labels.app', 'kubernetes.namespace_name'],
+    ['kubernetes.labels.app', 'kubernetes.namespace_name', 'kubernetes.namespace_name.keyword'],
   );
 });
 
@@ -414,6 +422,673 @@ test('include_source adds the raw document', async () => {
   assert.equal(result.logs[0].source.kubernetes.labels.app, 'frontend');
 });
 
+test('summarize_logs counts the matches without reading them', async () => {
+  const { call } = await connect();
+  fake.docs = [
+    doc('a', 0),
+    doc('b', 30_000, { level: 'ERROR', app: 'payments', namespace: 'billing' }),
+    doc('c', 60_000, { level: 'ERROR', app: 'payments', namespace: 'billing' }),
+    doc('d', 120_000, { level: 'ERROR', app: 'checkout' }),
+  ];
+
+  const result = (await call('summarize_logs', { ...SEARCH, from: 'now-1h' })).json();
+
+  const { body } = fake.searches[0]!;
+  assert.equal(body.size, 0);
+  // Without it the cluster stops counting at 10 000 matches.
+  assert.equal(body.track_total_hits, true);
+  assert.equal(body.timeout, '800ms');
+  assert.deepEqual(body.query.bool.must, [
+    { range: { '@timestamp': { gte: 'now-1h', format: 'strict_date_optional_time' } } },
+  ]);
+  // Both places for the level are counted. The namespace is analysed text, so its
+  // .keyword subfield is the one counted.
+  assert.deepEqual(
+    Object.entries(body.aggs)
+      .filter(([name]) => name.startsWith('top'))
+      .map(([, agg]) => (agg as { terms: unknown }).terms),
+    [
+      { field: 'log.level', size: 10 },
+      { field: 'level', size: 10 },
+      { field: 'kubernetes.namespace_name.keyword', size: 10 },
+      { field: 'kubernetes.labels.app', size: 10 },
+    ],
+  );
+  assert.deepEqual(body.aggs.first, {
+    min: { field: '@timestamp', format: 'strict_date_optional_time' },
+  });
+  assert.deepEqual(body.aggs.histogram, {
+    auto_date_histogram: { field: '@timestamp', buckets: 20, format: 'strict_date_optional_time' },
+  });
+  assert.deepEqual(body.aggs.without2, {
+    missing: { field: 'kubernetes.namespace_name.keyword' },
+  });
+
+  assert.deepEqual(result, {
+    total: 4,
+    first: '2026-11-25T10:00:00.000Z',
+    last: '2026-11-25T10:02:00.000Z',
+    histogram: {
+      interval: '1m',
+      counts: [
+        { time: '2026-11-25T10:00:00.000Z', count: 2 },
+        { time: '2026-11-25T10:01:00.000Z', count: 1 },
+        { time: '2026-11-25T10:02:00.000Z', count: 1 },
+      ],
+    },
+    top: {
+      level: {
+        field: 'log.level',
+        values: [
+          { value: 'ERROR', count: 3 },
+          { value: 'INFO', count: 1 },
+        ],
+        other: 0,
+        missing: 0,
+      },
+      namespace: {
+        field: 'kubernetes.namespace_name.keyword',
+        values: [
+          { value: 'shop', count: 2 },
+          { value: 'billing', count: 2 },
+        ],
+        other: 0,
+        missing: 0,
+      },
+      app: {
+        field: 'kubernetes.labels.app',
+        values: [
+          { value: 'payments', count: 2 },
+          { value: 'frontend', count: 1 },
+          { value: 'checkout', count: 1 },
+        ],
+        other: 0,
+        missing: 0,
+      },
+    },
+  });
+});
+
+test('summarize_logs counts the top_fields it is given and names the ones it cannot', async () => {
+  const { call } = await connect();
+  fake.docs = [doc('a', 0, { trace: 't1' }), doc('b', 1, { trace: 't2' })];
+
+  const result = (
+    await call('summarize_logs', {
+      ...SEARCH,
+      from: 'now-1h',
+      top_fields: [
+        'trace.id',
+        'message',
+        'no.such',
+        'message',
+        'client.geo.location',
+        'host.name',
+        'items.sku',
+        '__proto__',
+      ],
+    })
+  ).json();
+
+  assert.deepEqual(Object.keys(result.top), ['trace.id']);
+  assert.equal(result.top['trace.id'].values.length, 2);
+  assert.match(
+    result.note,
+    /Not counted: message, no\.such, client\.geo\.location, host\.name, items\.sku, __proto__\./,
+  );
+});
+
+test('summarize_logs counts a field once, however often it is named', async () => {
+  const { call } = await connect();
+  fake.docs = [doc('a', 0)];
+
+  const top_fields = [
+    'kubernetes.namespace_name',
+    'kubernetes.namespace_name.keyword',
+    'kubernetes.namespace_name.keyword',
+    'log.level',
+  ];
+  const result = (await call('summarize_logs', { ...SEARCH, from: 'now-1h', top_fields })).json();
+
+  assert.deepEqual(Object.keys(result.top), ['kubernetes.namespace_name', 'log.level']);
+  assert.equal(
+    result.note,
+    'kubernetes.namespace_name.keyword is the same field as kubernetes.namespace_name ' +
+      'and is listed there.',
+  );
+  assert.deepEqual(Object.keys(fake.searches[0]!.body.aggs).sort(), [
+    'first',
+    'histogram',
+    'last',
+    'top0',
+    'top1',
+    'without0',
+    'without1',
+  ]);
+});
+
+test('a field that is text in one index is counted through its keyword subfield', async () => {
+  const { call } = await connect();
+  fake.docs = [doc('a', 0)];
+
+  const result = (
+    await call('summarize_logs', { ...SEARCH, from: 'now-1h', top_fields: ['mixed.level'] })
+  ).json();
+
+  // The cluster fails the shards of the text index for a terms aggregation on mixed.level.
+  assert.equal(result.top['mixed.level'].field, 'mixed.level.keyword');
+});
+
+test('lines of the indices where such a field is a keyword are explained, not just missing', async () => {
+  const { call } = await connect();
+  fake.docs = [doc('old', 0), doc('new', 1)];
+  fake.docs[0]!._source.mixed = { level: 'ERROR' };
+  fake.docs[1]!._source.mixed = { level: 'WARN', index: 'keyword' };
+
+  const result = (
+    await call('summarize_logs', { ...SEARCH, from: 'now-1h', top_fields: ['mixed.level'] })
+  ).json();
+
+  assert.equal(fake.searches.length, 1);
+  assert.deepEqual(result.top['mixed.level'].values, [{ value: 'ERROR', count: 1 }]);
+  assert.equal(result.top['mixed.level'].missing, 1);
+  assert.match(result.note, /mixed\.level is text in some indices and a keyword in others/);
+});
+
+test('the field list is read once for several summaries of a pattern', async () => {
+  const { call } = await connect();
+  await call('summarize_logs', { ...SEARCH, from: 'now-1h' });
+  const readsBefore = fake.fieldReads;
+  await call('summarize_logs', { ...SEARCH, from: 'now-2h' });
+
+  assert.equal(fake.fieldReads, readsBefore);
+});
+
+test('summarize_logs on a pattern without an index says so', async () => {
+  const { call } = await connect();
+  const result = await call('summarize_logs', {
+    source: 'dev',
+    index_pattern: EMPTY_PATTERN,
+    from: 'now-1h',
+  });
+
+  assert.ok(result.error);
+  assert.match(result.text, /No index matches 'missing-\*'/);
+});
+
+test('a numeric field is counted, and its values stay numbers', async () => {
+  const { call } = await connect();
+  fake.docs = [doc('a', 0), doc('b', 1), doc('c', 2)];
+  fake.docs[0]!._source.http = { response: { status_code: 500 } };
+  fake.docs[1]!._source.http = { response: { status_code: 500 } };
+
+  const top_fields = ['http.response.status_code'];
+  const result = (await call('summarize_logs', { ...SEARCH, from: 'now-1h', top_fields })).json();
+
+  assert.deepEqual(result.top['http.response.status_code'], {
+    field: 'http.response.status_code',
+    values: [{ value: 500, count: 2 }],
+    other: 0,
+    missing: 1,
+  });
+});
+
+test('a time field that no index has leaves the counting to the cluster', async () => {
+  const { call } = await connect({ extra: 'time_field = "no.such.time"' });
+  fake.docs = [doc('a', 0)];
+
+  const result = (await call('summarize_logs', { ...SEARCH, query: 'boom' })).json();
+
+  assert.equal(result.total, 1);
+  assert.match(result.note, /no index of logs-\* has the field no\.such\.time/);
+
+  const ranged = await call('summarize_logs', { ...SEARCH, from: 'now-1h' });
+  assert.ok(!ranged.error);
+  assert.match(
+    ranged.json().note,
+    /has the field no\.such\.time, so the time range matches no line/,
+  );
+});
+
+test('a field with a different type in each index is not counted', async () => {
+  const { call } = await connect();
+  fake.docs = [doc('a', 0)];
+
+  const result = (
+    await call('summarize_logs', { ...SEARCH, from: 'now-1h', top_fields: ['severity'] })
+  ).json();
+
+  assert.deepEqual(result.top, {});
+  assert.match(result.note, /Not counted: severity\./);
+});
+
+test('a part kept in two fields is counted in the one that most lines have', async () => {
+  const { call } = await connect();
+  fake.docs = [doc('a', 0), doc('b', 1), doc('c', 2)];
+  // Two of the three lines come from a shipper that writes level, not log.level.
+  for (const stored of fake.docs.slice(1)) {
+    delete stored._source.log;
+    stored._source.level = 'WARN';
+  }
+
+  const result = (await call('summarize_logs', { ...SEARCH, from: 'now-1h' })).json();
+
+  assert.deepEqual(result.top.level, {
+    field: 'level',
+    values: [{ value: 'WARN', count: 2 }],
+    other: 0,
+    missing: 1,
+  });
+  assert.match(
+    result.note,
+    /level is counted in level\. Lines without it may keep it in log\.level:/,
+  );
+});
+
+test('with no field that most lines have, the one that the fewest lack is counted', async () => {
+  const { call } = await connect();
+  fake.docs = [doc('a', 0), doc('b', 1), doc('c', 2), doc('d', 3), doc('e', 4)];
+  // One line has log.level, two have level, two have neither.
+  for (const stored of fake.docs.slice(1)) {
+    delete stored._source.log;
+  }
+  fake.docs[1]!._source.level = 'WARN';
+  fake.docs[2]!._source.level = 'WARN';
+
+  const result = (await call('summarize_logs', { ...SEARCH, from: 'now-1h' })).json();
+
+  assert.equal(result.top.level.field, 'level');
+  assert.equal(result.top.level.missing, 3);
+});
+
+test('lines without the time field are said to be absent from the histogram', async () => {
+  const { call } = await connect();
+  fake.docs = [doc('a', 0), doc('b', 1), doc('c', 2)];
+  delete fake.docs[2]!._source['@timestamp'];
+
+  const result = (await call('summarize_logs', { ...SEARCH, query: 'boom' })).json();
+
+  assert.equal(result.total, 3);
+  assert.match(result.note, /1 of the lines have no @timestamp and are not in the histogram\./);
+});
+
+test('a summary cut short by the cluster does not blame lines without a time', async () => {
+  const { call } = await connect();
+  fake.docs = [doc('a', 0), doc('b', 1)];
+  delete fake.docs[1]!._source['@timestamp'];
+  fake.timedOut = true;
+
+  const result = (await call('summarize_logs', { ...SEARCH, query: 'boom' })).json();
+
+  assert.match(result.note, /Incomplete result/);
+  assert.doesNotMatch(result.note, /are not in the histogram/);
+});
+
+test('a field that exactly half of the lines have counts as the one most lines have', async () => {
+  const { call } = await connect();
+  fake.docs = [doc('a', 0), doc('b', 1)];
+  delete fake.docs[1]!._source.log;
+  fake.docs[1]!._source.level = 'WARN';
+
+  const result = (await call('summarize_logs', { ...SEARCH, from: 'now-1h' })).json();
+
+  assert.equal(result.top.level.field, 'log.level');
+});
+
+test('a second field is not mentioned when every line has the counted one', async () => {
+  const { call } = await connect();
+  fake.docs = [doc('a', 0), doc('b', 1)];
+  for (const stored of fake.docs) {
+    stored._source.level = 'WARN';
+  }
+
+  const result = (await call('summarize_logs', { ...SEARCH, from: 'now-1h' })).json();
+
+  assert.equal(result.top.level.field, 'log.level');
+  assert.equal(result.top.level.missing, 0);
+  assert.equal(result.note, undefined);
+});
+
+test('a partly text field that every line has in its keyword subfield needs no note', async () => {
+  const { call } = await connect();
+  fake.docs = [doc('a', 0)];
+  fake.docs[0]!._source.mixed = { level: 'ERROR' };
+
+  const result = (
+    await call('summarize_logs', { ...SEARCH, from: 'now-1h', top_fields: ['mixed.level'] })
+  ).json();
+
+  assert.equal(result.top['mixed.level'].missing, 0);
+  assert.equal(result.note, undefined);
+});
+
+test('matches of which none has the time field are explained too', async () => {
+  const { call } = await connect();
+  fake.docs = [doc('a', 0)];
+  delete fake.docs[0]!._source['@timestamp'];
+
+  const result = (await call('summarize_logs', { ...SEARCH, query: 'boom' })).json();
+
+  assert.ok(!('histogram' in result));
+  assert.match(result.note, /1 of the lines have no @timestamp and are not in the histogram\./);
+});
+
+test('a later field that every line has does not replace the one search_logs shows', async () => {
+  const { call } = await connect({
+    extra: 'fields = { app = ["kubernetes.labels.app", "log.level"] }',
+  });
+  fake.docs = [doc('a', 0, { app: 'payments' }), doc('b', 1, { app: 'payments' }), doc('c', 2)];
+  delete fake.docs[2]!._source.kubernetes.labels;
+
+  const result = (await call('summarize_logs', { ...SEARCH, from: 'now-1h' })).json();
+  const lines = (await call('search_logs', { ...SEARCH, from: 'now-1h' })).json().logs;
+
+  assert.equal(result.top.app.field, 'kubernetes.labels.app');
+  assert.deepEqual(result.top.app.values, [{ value: 'payments', count: 2 }]);
+  assert.equal(lines.at(-1).app, 'payments');
+  assert.match(result.note, /app is counted in kubernetes\.labels\.app\..*log\.level/);
+});
+
+test('a part is counted in a later field when no line has the earlier one', async () => {
+  const { call } = await connect();
+  fake.docs = [doc('a', 0)];
+  delete fake.docs[0]!._source.log;
+  fake.docs[0]!._source.level = 'WARN';
+
+  const result = (await call('summarize_logs', { ...SEARCH, from: 'now-1h' })).json();
+
+  assert.equal(result.top.level.field, 'level');
+  assert.equal(result.note, undefined);
+});
+
+test('a pattern whose field list Dashboards refuses still gets its total', async () => {
+  const { call } = await connect();
+  fake.docs = [doc('a', 0), doc('b', 1)];
+
+  const result = (
+    await call('summarize_logs', {
+      source: 'dev',
+      index_pattern: PARTLY_EMPTY_PATTERN,
+      from: 'now-1h',
+      top_fields: ['log.level'],
+    })
+  ).json();
+
+  assert.equal(result.total, 2);
+  assert.deepEqual(result.top, {});
+  assert.match(
+    result.note,
+    /^Only the total: Dashboards gave no field list for logs-\*,missing-\*/,
+  );
+  assert.doesNotMatch(result.note, /Not counted|No index matches/);
+  // Nothing to aggregate, so the search asks for the count alone.
+  assert.ok(!('aggs' in fake.searches[0]!.body));
+});
+
+test('a second field for a part is not mentioned when no line uses it', async () => {
+  const { call } = await connect();
+  fake.docs = [doc('a', 0)];
+  delete fake.docs[0]!._source.kubernetes.labels;
+
+  const result = (await call('summarize_logs', { ...SEARCH, from: 'now-1h' })).json();
+
+  assert.equal(result.top.level.field, 'log.level');
+  assert.equal(result.top.app.missing, 1);
+  assert.equal(result.note, undefined);
+});
+
+test('two parts configured to the same field are both counted', async () => {
+  const { call } = await connect({
+    extra: 'fields = { namespace = ["log.level"], app = ["log.level"] }',
+  });
+  fake.docs = [doc('a', 0)];
+
+  const result = (await call('summarize_logs', { ...SEARCH, from: 'now-1h' })).json();
+
+  assert.deepEqual(Object.keys(result.top), ['level', 'namespace', 'app']);
+  assert.deepEqual(result.top.app, result.top.level);
+
+  // log.level is counted once for the three parts, next to the other place for the level.
+  const counted = Object.entries(fake.searches[0]!.body.aggs)
+    .filter(([name]) => name.startsWith('top'))
+    .map(([, agg]) => (agg as { terms: { field: string } }).terms.field);
+  assert.deepEqual(counted, ['log.level', 'level']);
+});
+
+test('counts that the shards could not add up exactly are called approximate', async () => {
+  const { call } = await connect();
+  fake.docs = [doc('a', 0)];
+  fake.countError = 3;
+
+  const result = (
+    await call('summarize_logs', { ...SEARCH, from: 'now-1h', top_fields: ['trace.id'] })
+  ).json();
+
+  assert.match(result.note, /The counts of trace\.id are approximate/);
+  assert.ok(!('approximate' in result.top['trace.id']));
+});
+
+test('summarize_logs sends the query next to the time range', async () => {
+  const { call } = await connect();
+  await call('summarize_logs', { ...SEARCH, query: ' log.level:ERROR ', to: 'now' });
+
+  assert.deepEqual(fake.searches[0]!.body.query.bool.must, [
+    { range: { '@timestamp': { lte: 'now', format: 'strict_date_optional_time' } } },
+    { query_string: { query: 'log.level:ERROR', analyze_wildcard: true } },
+  ]);
+});
+
+test('summarize_logs says how many lines lack a counted field or have a rarer value', async () => {
+  const { call } = await connect();
+  fake.docs = Array.from({ length: 12 }, (_, i) => doc(`d${i}`, i, { trace: `t${i}` }));
+  delete fake.docs[0]!._source.trace;
+
+  const result = (
+    await call('summarize_logs', { ...SEARCH, from: 'now-1h', top_fields: ['trace.id'] })
+  ).json();
+
+  const top = result.top['trace.id'];
+  assert.equal(top.values.length, 10);
+  assert.equal(top.other, 1);
+  assert.equal(top.missing, 1);
+});
+
+test('another failure to read the field list is an error, not a summary without fields', async () => {
+  const { call } = await connect();
+  fake.docs = [doc('a', 0)];
+  fake.failFields = true;
+
+  const result = await call('summarize_logs', { ...SEARCH, from: 'now-1h' });
+
+  assert.ok(result.error);
+  assert.match(result.text, /Reading fields failed/);
+  assert.equal(fake.searches.length, 0);
+});
+
+test('the kept field list is read again after a minute', async (t) => {
+  const { call } = await connect();
+  t.after(() => mock.timers.reset());
+  mock.timers.enable({ apis: ['Date'], now: Date.now() });
+
+  await call('summarize_logs', { ...SEARCH, from: 'now-1h' });
+  const readsBefore = fake.fieldReads;
+
+  mock.timers.tick(59_000);
+  await call('summarize_logs', { ...SEARCH, from: 'now-1h' });
+  assert.equal(fake.fieldReads, readsBefore);
+
+  mock.timers.tick(2_000);
+  await call('summarize_logs', { ...SEARCH, from: 'now-1h' });
+  assert.equal(fake.fieldReads, readsBefore + 1);
+});
+
+test('the time span and the histogram use the configured time field', async () => {
+  const { call } = await connect({ extra: 'time_field = "event.created"' });
+  await call('summarize_logs', { ...SEARCH, query: 'boom' });
+
+  const { aggs } = fake.searches[0]!.body;
+  assert.equal(aggs.first.min.field, 'event.created');
+  assert.equal(aggs.last.max.field, 'event.created');
+  assert.equal(aggs.histogram.auto_date_histogram.field, 'event.created');
+});
+
+test('list_fields reads a fresh list each time', async () => {
+  const { call } = await connect();
+  await call('summarize_logs', { ...SEARCH, from: 'now-1h' });
+  const readsBefore = fake.fieldReads;
+
+  await call('list_fields', SEARCH);
+  await call('list_fields', SEARCH);
+
+  assert.equal(fake.fieldReads, readsBefore + 2);
+});
+
+test('a failed read of the field list is not kept', async () => {
+  const { call } = await connect();
+  const missing = { source: 'dev', index_pattern: EMPTY_PATTERN, from: 'now-1h' };
+
+  await call('summarize_logs', missing);
+  const readsBefore = fake.fieldReads;
+  await call('summarize_logs', missing);
+
+  assert.equal(fake.fieldReads, readsBefore + 1);
+});
+
+test('a long counted value is cut short', async () => {
+  const { call } = await connect();
+  fake.docs = [doc('a', 0, { trace: 'x'.repeat(500) })];
+
+  const result = (
+    await call('summarize_logs', { ...SEARCH, from: 'now-1h', top_fields: ['trace.id'] })
+  ).json();
+
+  assert.equal(result.top['trace.id'].values[0].value, `${'x'.repeat(200)} ...[truncated]`);
+});
+
+test('a date field is not counted, because its top values are single milliseconds', async () => {
+  const { call } = await connect();
+  const result = (
+    await call('summarize_logs', { ...SEARCH, from: 'now-1h', top_fields: ['@timestamp'] })
+  ).json();
+
+  assert.deepEqual(result.top, {});
+  assert.match(result.note, /Not counted: @timestamp\./);
+});
+
+test('more than ten top_fields are rejected by the input schema', async () => {
+  const { call } = await connect();
+  const top_fields = Array.from({ length: 11 }, (_, i) => `f${i}`);
+  const result = await call('summarize_logs', { ...SEARCH, from: 'now-1h', top_fields });
+
+  assert.ok(result.error);
+  assert.match(result.text, /top_fields/);
+});
+
+test('a line part without a countable field is named, not left out silently', async () => {
+  const { call } = await connect({ extra: 'fields = { level = ["message"] }' });
+  fake.docs = [doc('a', 0)];
+
+  const result = (await call('summarize_logs', { ...SEARCH, from: 'now-1h' })).json();
+
+  assert.deepEqual(Object.keys(result.top), ['namespace', 'app']);
+  assert.match(result.note, /Not counted: level \(looked in message\)\./);
+});
+
+test('summarize_logs without a match has no time span and no histogram', async () => {
+  const { call } = await connect();
+  const result = (await call('summarize_logs', { ...SEARCH, from: 'now-1h' })).json();
+
+  assert.equal(result.total, 0);
+  assert.equal(result.note, undefined);
+  assert.ok(!('first' in result) && !('last' in result) && !('histogram' in result));
+  assert.deepEqual(result.top.level, { field: 'log.level', values: [], other: 0, missing: 0 });
+});
+
+test('a time range on a time field that is not a date is refused, not compared as text', async () => {
+  const { call } = await connect({ extra: 'time_field = "log.level"' });
+  const result = await call('summarize_logs', { ...SEARCH, from: 'now-1h' });
+
+  assert.ok(result.error);
+  assert.match(result.text, /time range cannot be applied: log\.level is not a date field/);
+  assert.equal(fake.searches.length, 0);
+});
+
+test('a time field that is a date in only some indices gets advice that fits', async () => {
+  const { call } = await connect({ extra: 'time_field = "severity"' });
+  const result = await call('summarize_logs', { ...SEARCH, from: 'now-1h' });
+
+  assert.ok(result.error);
+  assert.match(result.text, /severity is a date in some indices of logs-\* and another type/);
+  assert.doesNotMatch(result.text, /configuration/);
+});
+
+test('an earlier field for a part that cannot be counted is named', async () => {
+  const { call } = await connect({ extra: 'fields = { level = ["message", "log.level"] }' });
+  fake.docs = [doc('a', 0)];
+
+  const result = (await call('summarize_logs', { ...SEARCH, from: 'now-1h' })).json();
+
+  assert.equal(result.top.level.field, 'log.level');
+  assert.equal(
+    result.note,
+    'level: message cannot be counted, so log.level is counted instead. ' +
+      'search_logs shows the first of these that a line has.',
+  );
+});
+
+test('a summary that ran out of time on the cluster says so', async () => {
+  const { call } = await connect();
+  fake.docs = [doc('a', 0)];
+  fake.timedOut = true;
+
+  const result = (await call('summarize_logs', { ...SEARCH, from: 'now-1h' })).json();
+
+  assert.equal(result.total, 1);
+  assert.match(result.note, /Incomplete result: the search timed out on the cluster/);
+});
+
+test('a time field that is not a date still gives the counts, with a note', async () => {
+  const { call } = await connect({ extra: 'time_field = "log.level"' });
+  fake.docs = [doc('a', 0, { level: 'ERROR' })];
+
+  const result = (await call('summarize_logs', { ...SEARCH, query: 'boom' })).json();
+
+  assert.equal(result.total, 1);
+  assert.deepEqual(result.top.level.values, [{ value: 'ERROR', count: 1 }]);
+  assert.ok(!('histogram' in result));
+  assert.match(result.note, /log\.level is not a date field in logs-\*/);
+});
+
+test('summarize_logs refuses to count the whole index', async () => {
+  const { call } = await connect();
+  const result = await call('summarize_logs', SEARCH);
+
+  assert.ok(result.error);
+  assert.match(result.text, /Give a query, a time range/);
+  assert.equal(fake.searches.length, 0);
+});
+
+test('summarize_logs reports failed shards next to the counts that came back', async () => {
+  const { call } = await connect();
+  fake.docs = [doc('a', 0)];
+  fake.failedShards = 1;
+
+  const result = (await call('summarize_logs', { ...SEARCH, from: 'now-1h' })).json();
+
+  assert.equal(result.total, 1);
+  assert.match(result.note, /Incomplete result: 1 of 3 shards failed/);
+});
+
+test('an aggregation the cluster refuses is passed on as an error', async () => {
+  const { call } = await connect();
+  fake.searchError = { reason: 'all shards failed', root_cause: [{ reason: 'too many buckets' }] };
+
+  const result = await call('summarize_logs', { ...SEARCH, from: 'now-1h' });
+
+  assert.ok(result.error);
+  assert.match(result.text, /Search error: too many buckets/);
+});
+
 test('get_trace finds only the lines of that trace and groups them', async () => {
   const { call } = await connect();
   const id = '4BF92F35-77B3-4DA6-A3CE-929D0E0E4736';
@@ -545,7 +1220,7 @@ test('a forbidden search reports the 403 and its reason after one fresh login', 
   const result = await call('search_logs', { ...SEARCH, from: 'now-1h' });
 
   assert.ok(result.error);
-  assert.match(result.text, /HTTP 403 .*no permissions for \[indices:data\/read\/msearch\]/);
+  assert.match(result.text, /HTTP 403 .*no permissions for \[indices:data\/read\/msearch]/);
   assert.match(result.text, /user 'reader' probably lacks the permission/);
   assert.equal(fake.logins, loginsBefore + 1);
 });

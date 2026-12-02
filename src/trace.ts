@@ -10,17 +10,29 @@ export type Line = Row & { source?: unknown };
 /** A line inside a trace group, without what the group already says. */
 export type TraceLine = Omit<Line, 'id' | 'namespace' | 'app' | 'trace_id' | 'source'>;
 
+/**
+ * Text from a log, cut at a limit. The limit counts code points, so a cut never
+ * lands inside a surrogate pair.
+ */
+export function cutText(text: string, limit = MAX_MESSAGE): string {
+  // The length check comes first because it is cheap and a shorter string cannot be over the limit.
+  if (text.length <= limit) {
+    return text;
+  }
+
+  const codePoints = Array.from(text);
+  if (codePoints.length <= limit) {
+    return text;
+  }
+
+  return `${codePoints.slice(0, limit).join('')} ...[truncated]`;
+}
+
 export function toLine(hit: Hit, includeSource = false): Line {
   const line: Line = { ...hit.row };
 
-  // The limit counts code points, so a cut never lands inside a surrogate pair.
-  // The length check comes first because it is cheap and a shorter string cannot be over the limit.
-  if (line.message !== undefined && line.message.length > MAX_MESSAGE) {
-    const codePoints = Array.from(line.message);
-
-    if (codePoints.length > MAX_MESSAGE) {
-      line.message = `${codePoints.slice(0, MAX_MESSAGE).join('')} ...[truncated]`;
-    }
+  if (line.message !== undefined) {
+    line.message = cutText(line.message);
   }
 
   if (includeSource) {

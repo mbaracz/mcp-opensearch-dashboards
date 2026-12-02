@@ -102,17 +102,29 @@ sample logs and a user for the agent.
 | `list_sources`        | The configured Dashboards instances                                       |
 | `list_index_patterns` | Index patterns of a source, for example `logs-*`                          |
 | `list_fields`         | Field names and types of an index pattern, up to 300, for writing queries |
+| `summarize_logs`      | Counts instead of lines: matches over time, top levels, namespaces, apps  |
 | `search_logs`         | Lines matching a query, a time range, or both, newest first               |
 | `get_trace`           | The lines of one trace, oldest first, grouped by namespace and then app   |
 
-`search_logs` takes a Lucene query (`query_string`) and time bounds as ISO 8601 or date math
-(`now-1h`). It is the syntax of the Dashboards search bar with DQL switched off, so write `AND`,
-`OR` and `NOT` in upper case. It refuses to run with neither a query nor a time range.
+`summarize_logs` and `search_logs` take a Lucene query (`query_string`) and time bounds as ISO 8601
+or date math (`now-1h`). It is the syntax of the Dashboards search bar with DQL switched off, so
+write `AND`, `OR` and `NOT` in upper case. Both refuse to run with neither a query nor a time range.
+A summary counts every line that matches, so give it a time range on a large pattern.
+
+`summarize_logs` tells the agent where to look before it reads any line: the number of matches, the
+first and last time, a histogram of up to 20 buckets between them, and the 10 most common values of
+level, namespace and app. `top_fields` counts other fields instead. A text field is counted through
+its `.keyword` subfield, which leaves out values too long for it (256 characters by default). Each
+list also says how many lines have a rarer value and how many have none in the counted field. Where
+the lines of a pattern keep a part in different fields, such as `log.level` and `level`, the first
+of them that most matching lines have is counted, or else the one that the fewest lack, and the
+result names the others when lines lack it. The field list of a pattern is kept for a minute, so a
+field mapped just now can take that long to appear.
 
 Results are kept small for the model. A search returns 100 lines by default and a trace 200, with
-1000 as the maximum. Messages are cut at 2000 characters, the raw document comes only with
-`include_source`, and a result stops growing at about 200 000 characters. When there is more,
-`next_cursor` continues where the result ended.
+1000 as the maximum. Messages are cut at 2000 characters and counted values at 200, the raw
+document comes only with `include_source`, and a page of lines stops growing at about 200 000
+characters. When there is more, `next_cursor` continues where the result ended.
 
 ## Configuration
 
@@ -186,9 +198,9 @@ login, the tenant choice for its own session, and reads: the saved index pattern
 pattern, and searches through the console.
 
 The model receives what the tools return: log lines (the raw document only with `include_source`),
-field names, index pattern names, and for each source its name, URL, tenant and user name. Your MCP
-client may store these results too: Claude Code saves a result of more than 50 000 characters to a
-file.
+counts and the most common values of the counted fields, field names, index pattern names, and for
+each source its name, URL, tenant and user name. Your MCP client may store these results too: Claude
+Code saves a result of more than 50 000 characters to a file.
 
 ### Passwords and TLS
 
@@ -234,4 +246,4 @@ by namespace and app, with field names you can configure. Pick another server wh
 | [opensearch-mcp-server-py](https://github.com/opensearch-project/opensearch-mcp-server-py), by the OpenSearch project        | The OpenSearch REST API                         | The agent can reach the API. It covers much more than logs, supports AWS IAM, and can also write.  |
 | [In-cluster MCP server](https://docs.opensearch.org/latest/ml-commons-plugin/mcp/in-cluster-mcp-server/), part of OpenSearch | The REST API of the cluster it runs in          | It needs OpenSearch 3.3 or newer and access to the API, and runs without an extra process.         |
 | [opensearch-dashboard-mcp](https://pypi.org/project/opensearch-dashboard-mcp/)                                               | Dashboards, the search endpoint behind Discover | Your account cannot use the Dev Tools console, or you need a tenant other than Global and Private. |
-| [mcp-opensearch](https://github.com/bunnyiesart/mcp-opensearch)                                                              | The Dashboards console, or the REST API         | You want aggregations, PPL or alerting data, read-only.                                            |
+| [mcp-opensearch](https://github.com/bunnyiesart/mcp-opensearch)                                                              | The Dashboards console, or the REST API         | You want PPL, alerting data or aggregations of your own, read-only.                                |
