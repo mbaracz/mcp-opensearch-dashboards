@@ -153,9 +153,12 @@ export function nextCursor(search: Search, page: Page): Cursor | undefined {
   return { at, seen };
 }
 
-export function parsePage(body: unknown, mapping: LineMapping, pattern: string): Page {
+/**
+ * `index` is the place of the search in a request that carried several.
+ */
+export function parsePage(body: unknown, mapping: LineMapping, pattern: string, index = 0): Page {
   const parsed = msearchSchema.safeParse(body);
-  const response = parsed.data?.responses[0];
+  const response = parsed.data?.responses[index];
 
   if (!response) {
     const issue = parsed.error?.issues[0];

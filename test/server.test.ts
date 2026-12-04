@@ -40,6 +40,7 @@ beforeEach(() => {
   fake.delayMs = 0;
   fake.rejectionDelaysMs = [];
   fake.failedShards = 0;
+  fake.failedShardsOnlyAt = undefined;
   fake.countError = 0;
   fake.timedOut = false;
   fake.failFields = false;
@@ -98,6 +99,7 @@ function doc(
       message: fields.message ?? `message ${id}`,
       kubernetes: {
         namespace_name: fields.namespace ?? 'shop',
+        ...(fields.pod ? { pod_name: fields.pod } : {}),
         labels: { app: fields.app ?? 'frontend' },
       },
       trace: { id: fields.trace ?? 't1' },
@@ -105,7 +107,7 @@ function doc(
   };
 }
 
-test('the server introduces itself and lists six read-only tools', async () => {
+test('the server introduces itself and lists seven read-only tools', async () => {
   const { client } = await connect();
 
   assert.deepEqual(client.getServerVersion(), {
@@ -117,6 +119,7 @@ test('the server introduces itself and lists six read-only tools', async () => {
   const { tools } = await client.listTools();
   const names = tools.map((tool) => tool.name).sort();
   assert.deepEqual(names, [
+    'get_log_context',
     'get_trace',
     'list_fields',
     'list_index_patterns',
@@ -1136,7 +1139,29 @@ test('lines inside a trace group do not repeat what the group says', async () =>
   const trace = (await call('get_trace', { ...SEARCH, trace_id: 't1' })).json();
   const line = trace.namespaces[0].apps[0].logs[0];
 
-  assert.deepEqual(line, { time: '2026-11-25T10:00:00.000Z', level: 'INFO', message: 'message a' });
+  assert.deepEqual(line, {
+    id: 'logs-2026.11.25/a',
+    time: '2026-11-25T10:00:00.000Z',
+    level: 'INFO',
+    message: 'message a',
+  });
+});
+
+test('a line of a trace has the id that get_log_context takes', async () => {
+  const { call } = await connect();
+  fake.docs = [doc('a', 0), doc('b', 1_000)];
+
+  const trace = (await call('get_trace', { ...SEARCH, trace_id: 't1' })).json();
+  const { id } = trace.namespaces[0].apps[0].logs[1];
+  const context = (await call('get_log_context', { ...SEARCH, id })).json();
+
+  assert.deepEqual(
+    context.lines.map((line: { id: string; anchor?: boolean }) => [line.id, line.anchor]),
+    [
+      ['logs-2026.11.25/a', undefined],
+      ['logs-2026.11.25/b', true],
+    ],
+  );
 });
 
 test('a result that fills its pages exactly ends without an extra empty page', async () => {
@@ -1177,6 +1202,396 @@ test('an unknown trace id is an error that names the fields searched', async () 
 
   assert.ok(missing.error);
   assert.match(missing.text, /No log lines with trace id nope .* trace\.id, trace_id/);
+});
+
+const ANCHOR = { ...SEARCH, id: 'logs-2026.11.25/x' };
+const contextIds = (context: { lines: { id: string }[] }) =>
+  context.lines.map((line) => line.id.split('/')[1]).join('');
+
+test('get_log_context returns the lines of the same pod around a line, oldest first', async () => {
+  const { call } = await connect();
+  fake.docs = [
+    doc('a', 0, { pod: 'p1' }),
+    doc('b', 1, { pod: 'p1' }),
+    doc('other', 2, { pod: 'p2' }),
+    doc('x', 3, { pod: 'p1', level: 'ERROR', message: 'boom' }),
+    doc('c', 4, { pod: 'p1' }),
+  ];
+
+  const context = (await call('get_log_context', ANCHOR)).json();
+
+  const [anchor, before, after] = fake.searches;
+  assert.equal(fake.searches.length, 3);
+  assert.equal(anchor!.index, 'logs-2026.11.25');
+  assert.equal(anchor!.body.size, 1);
+  assert.deepEqual(anchor!.body.query.bool.must, [{ ids: { values: ['x'] } }]);
+
+  const samePod = { match_phrase: { 'kubernetes.pod_name': 'p1' } };
+  assert.equal(before!.index, 'logs-*');
+  assert.equal(before!.body.size, 20);
+  assert.equal(before!.body.sort[0]['@timestamp'].order, 'desc');
+  assert.deepEqual(before!.body.query.bool, {
+    must: [samePod, { range: { '@timestamp': { lte: BASE + 3, format: 'epoch_millis' } } }],
+    must_not: [{ ids: { values: ['x'] } }],
+  });
+
+  assert.equal(after!.index, 'logs-*');
+  assert.equal(after!.body.size, 20);
+  assert.equal(after!.body.sort[0]['@timestamp'].order, 'asc');
+  assert.deepEqual(after!.body.query.bool, {
+    must: [samePod, { range: { '@timestamp': { gt: BASE + 3, format: 'epoch_millis' } } }],
+    must_not: [],
+  });
+
+  assert.deepEqual(context.scope, { by: 'pod', field: 'kubernetes.pod_name', value: 'p1' });
+  assert.deepEqual([context.more_before, context.more_after], [false, false]);
+  assert.equal('note' in context, false);
+  assert.equal(contextIds(context), 'abxc');
+  assert.deepEqual(context.lines[2], {
+    id: 'logs-2026.11.25/x',
+    time: '2026-11-25T10:00:00.003Z',
+    level: 'ERROR',
+    namespace: 'shop',
+    app: 'frontend',
+    pod: 'p1',
+    message: 'boom',
+    trace_id: 't1',
+    anchor: true,
+  });
+  assert.equal('anchor' in context.lines[0], false);
+});
+
+test('without a pod the context is that of the app, and without an app all lines', async () => {
+  const { call } = await connect();
+  const bare = (id: string, offsetMs: number) => ({
+    _id: id,
+    _source: {
+      '@timestamp': new Date(BASE + offsetMs).toISOString(),
+      message: id,
+      kubernetes: { namespace_name: 'shop' },
+    },
+  });
+  fake.docs = [doc('a', 0, { app: 'cart' }), doc('x', 1), doc('b', 2), bare('y', 3)];
+
+  const ofApp = (await call('get_log_context', ANCHOR)).json();
+  assert.deepEqual(ofApp.scope, { by: 'app', field: 'kubernetes.labels.app', value: 'frontend' });
+  assert.deepEqual(fake.searches[1]!.body.query.bool.must[0], {
+    match_phrase: { 'kubernetes.labels.app': 'frontend' },
+  });
+  assert.equal(contextIds(ofApp), 'xb');
+
+  const ofAll = (await call('get_log_context', { ...SEARCH, id: 'logs-2026.11.25/y' })).json();
+  assert.deepEqual(ofAll.scope, { by: 'all' });
+  assert.deepEqual(fake.searches[4]!.body.query.bool.must, [
+    { range: { '@timestamp': { lte: BASE + 3, format: 'epoch_millis' } } },
+  ]);
+  assert.equal(contextIds(ofAll), 'axby');
+});
+
+test('get_log_context filters on the scope it is given', async () => {
+  const { call } = await connect();
+  fake.docs = [
+    doc('a', 0, { pod: 'p2', app: 'cart', namespace: 'edge' }),
+    doc('b', 1, { pod: 'p2', app: 'cart' }),
+    doc('c', 2, { pod: 'p2' }),
+    doc('d', 3, { pod: 'p1' }),
+    doc('x', 4, { pod: 'p1' }),
+  ];
+
+  const expected = {
+    pod: [{ 'kubernetes.pod_name': 'p1' }, 'dx'],
+    app: [{ 'kubernetes.labels.app': 'frontend' }, 'cdx'],
+    namespace: [{ 'kubernetes.namespace_name': 'shop' }, 'bcdx'],
+    all: [undefined, 'abcdx'],
+  } as const;
+
+  for (const [scope, [phrase, ids]] of Object.entries(expected)) {
+    fake.searches.length = 0;
+    const context = (await call('get_log_context', { ...ANCHOR, scope })).json();
+    const [field, value] = Object.entries(phrase ?? {})[0] ?? [];
+
+    assert.deepEqual(context.scope, phrase ? { by: scope, field, value } : { by: 'all' }, scope);
+    assert.equal(contextIds(context), ids, scope);
+    for (const { body } of fake.searches.slice(1)) {
+      const phrases = body.query.bool.must.filter((clause: any) => clause.match_phrase);
+      assert.deepEqual(phrases, phrase ? [{ match_phrase: phrase }] : [], scope);
+    }
+  }
+});
+
+test('a scope the line has no value for is an error that names the ones that work', async () => {
+  const { call } = await connect();
+  fake.docs = [doc('x', 0)];
+
+  const refused = await call('get_log_context', { ...ANCHOR, scope: 'pod' });
+
+  assert.ok(refused.error);
+  assert.match(refused.text, /has no pod \(looked in the fields kubernetes\.pod_name, /);
+  assert.match(refused.text, /Scopes that work for it: app, namespace, all\./);
+  assert.equal(fake.searches.length, 1, 'only the lookup of the line');
+});
+
+test('before and after limit the lines, and say whether there are more', async () => {
+  const { call } = await connect();
+  fake.docs = [doc('a', 0), doc('b', 1), doc('x', 2), doc('c', 3), doc('d', 4)];
+
+  const one = (await call('get_log_context', { ...ANCHOR, before: 1, after: 1 })).json();
+  assert.deepEqual(
+    fake.searches.slice(1).map(({ body }) => body.size),
+    [1, 1],
+  );
+  assert.equal(contextIds(one), 'bxc');
+  assert.deepEqual([one.more_before, one.more_after], [true, true]);
+
+  const none = (await call('get_log_context', { ...ANCHOR, before: 0, after: 2 })).json();
+  assert.equal(fake.searches[4]!.body.size, 0);
+  assert.equal(contextIds(none), 'xcd');
+  assert.deepEqual([none.more_before, none.more_after], [true, false]);
+
+  const alone = (await call('get_log_context', { ...ANCHOR, before: 0, after: 0 })).json();
+  assert.equal(contextIds(alone), 'x');
+  assert.deepEqual([alone.more_before, alone.more_after], [true, true]);
+});
+
+test('before and after are capped at 100 lines', async () => {
+  const { call } = await connect();
+  fake.docs = [doc('x', 0)];
+
+  await call('get_log_context', { ...ANCHOR, before: 5000, after: 101 });
+
+  assert.deepEqual(
+    fake.searches.slice(1).map(({ body }) => body.size),
+    [100, 100],
+  );
+});
+
+test('lines of the same millisecond as the line count as before it, and it comes once', async () => {
+  const { call } = await connect();
+  fake.docs = [doc('a', 0), doc('b', 5), doc('x', 5), doc('c', 5), doc('d', 6)];
+
+  const context = (await call('get_log_context', ANCHOR)).json();
+  const ids = context.lines.map((line: { id: string }) => line.id.split('/')[1]);
+
+  assert.deepEqual(ids.slice(0, 3).sort(), ['a', 'b', 'c']);
+  assert.deepEqual(ids.slice(3), ['x', 'd']);
+  assert.equal(context.lines.filter((line: { anchor?: boolean }) => line.anchor).length, 1);
+});
+
+test('an id that no line has is an error that says where ids come from', async () => {
+  const { call } = await connect();
+  fake.docs = [doc('a', 0)];
+
+  const missing = await call('get_log_context', ANCHOR);
+  assert.ok(missing.error);
+  assert.match(missing.text, /No log line with id logs-2026\.11\.25\/x was found\. Ids come from/);
+  assert.match(missing.text, /search_logs or get_trace\.$/);
+  assert.equal(fake.searches.length, 1);
+
+  fake.failedShards = 1;
+  const unsure = await call('get_log_context', ANCHOR);
+  assert.match(unsure.text, /incomplete: 1 of 3 shards failed.*may still exist/);
+});
+
+test('an id without an index or a document id is refused before any request', async () => {
+  const { call } = await connect();
+
+  for (const id of ['', 'x', '/x', 'logs-2026.11.25/', 'logs-*/a', 'logs-a,logs-b/a']) {
+    const refused = await call('get_log_context', { ...SEARCH, id });
+    assert.ok(refused.error, id);
+    assert.match(refused.text, /is not the id of a log line.*<index>\/<document id>/, id);
+  }
+  assert.equal(fake.searches.length, 0);
+});
+
+test('a negative number of lines is refused by the input schema', async () => {
+  const { call } = await connect();
+  fake.docs = [doc('a', 0)];
+
+  for (const side of ['before', 'after']) {
+    const refused = await call('get_log_context', {
+      ...SEARCH,
+      id: 'logs-2026.11.25/a',
+      [side]: -1,
+    });
+    assert.ok(refused.error, side);
+    assert.match(refused.text, new RegExp(side), side);
+  }
+  assert.equal(fake.searches.length, 0);
+});
+
+test('a document id may contain a slash', async () => {
+  const { call } = await connect();
+  fake.docs = [doc('x/1', 0)];
+
+  const context = (await call('get_log_context', { ...SEARCH, id: 'logs-2026.11.25/x/1' })).json();
+
+  assert.deepEqual(fake.searches[0]!.body.query.bool.must, [{ ids: { values: ['x/1'] } }]);
+  assert.equal(context.lines[0].id, 'logs-2026.11.25/x/1');
+});
+
+test('a line without a usable time has no context', async () => {
+  const { call } = await connect();
+  fake.docs = [doc('x', 0)];
+  fake.sentinelSortValues = true;
+
+  const refused = await call('get_log_context', ANCHOR);
+
+  assert.ok(refused.error);
+  assert.match(refused.text, /has no usable time in @timestamp/);
+  assert.equal(fake.searches.length, 1);
+});
+
+test('get_log_context reports failed shards in a note', async () => {
+  const { call } = await connect();
+  fake.docs = [doc('a', 0), doc('x', 1)];
+  fake.failedShards = 2;
+
+  const context = (await call('get_log_context', ANCHOR)).json();
+
+  assert.match(context.note, /Incomplete result: 2 of 3 shards failed \(failed to create query\)/);
+  assert.equal(contextIds(context), 'ax');
+});
+
+test('each of the three searches of get_log_context can make the result incomplete', async () => {
+  const { call } = await connect();
+  fake.docs = [doc('a', 0), doc('x', 1), doc('b', 2)];
+  fake.failedShards = 2;
+
+  for (const [at, search] of ['the line', 'before', 'after'].entries()) {
+    fake.searches.length = 0;
+    fake.failedShardsOnlyAt = at;
+
+    const context = (await call('get_log_context', ANCHOR)).json();
+
+    assert.match(context.note ?? '', /Incomplete result: 2 of 3 shards failed/, search);
+    assert.equal(contextIds(context), 'axb', search);
+  }
+});
+
+test('a pod field that is empty counts as no pod', async () => {
+  const { call } = await connect();
+  const noPod = doc('x', 1, { pod: 'p1' });
+  noPod._source.kubernetes.pod_name = '';
+  fake.docs = [doc('a', 0, { pod: 'p1' }), noPod];
+
+  const context = (await call('get_log_context', ANCHOR)).json();
+  assert.equal(context.scope.by, 'app');
+  assert.equal(contextIds(context), 'ax');
+
+  const refused = await call('get_log_context', { ...ANCHOR, scope: 'pod' });
+  assert.match(refused.text, /has no pod .*Scopes that work for it: app, namespace, all\./);
+});
+
+const SAME_TIME_NOTE = /Every line before the line shares its timestamp, and there are more/;
+
+test('stepping back into more same-millisecond lines than `before` gets a note', async () => {
+  const { call } = await connect();
+  const shared = ['s1', 's2', 's3', 's4', 's5'].map((id) => doc(id, 1000));
+  fake.docs = [doc('a', 0), ...shared, doc('x', 2000)];
+
+  const first = (await call('get_log_context', { ...ANCHOR, before: 2, after: 0 })).json();
+  assert.equal(first.lines.length, 3);
+  assert.equal(first.more_before, true);
+  assert.equal('note' in first, false, 'the line itself shares no timestamp');
+
+  const stuck = (
+    await call('get_log_context', { ...SEARCH, id: first.lines[0].id, before: 2, after: 0 })
+  ).json();
+  assert.equal(stuck.more_before, true);
+  assert.match(stuck.note, SAME_TIME_NOTE);
+  assert.match(stuck.note, /Raise `before`/);
+
+  const raised = (
+    await call('get_log_context', { ...SEARCH, id: first.lines[0].id, before: 5, after: 0 })
+  ).json();
+  assert.equal(raised.lines[0].id, 'logs-2026.11.25/a');
+  assert.deepEqual([raised.more_before, 'note' in raised], [false, false]);
+});
+
+test('a page that reaches past the timestamp of the line has no such note', async () => {
+  const { call } = await connect();
+  fake.docs = [doc('a', 0), doc('b', 500), doc('s1', 1000), doc('x', 1000), doc('z', 2000)];
+
+  const past = (await call('get_log_context', { ...ANCHOR, before: 2 })).json();
+  assert.equal(past.more_before, true);
+  assert.equal('note' in past, false);
+
+  const all = (await call('get_log_context', { ...ANCHOR, before: 1, scope: 'all' })).json();
+  assert.match(all.note, SAME_TIME_NOTE, 'not known whether the line left out shares it');
+});
+
+test('same-millisecond lines that are all returned need no note', async () => {
+  const { call } = await connect();
+  fake.docs = [doc('s1', 0), doc('s2', 0), doc('x', 0)];
+
+  const context = (await call('get_log_context', ANCHOR)).json();
+
+  assert.equal(context.lines.length, 3);
+  assert.equal(context.more_before, false);
+  assert.equal('note' in context, false);
+});
+
+test('a cut by the size budget inside one millisecond does not ask for a larger before', async () => {
+  const { call } = await connect();
+  const message = 'x'.repeat(1900);
+  fake.docs = [doc('x', 0), ...Array.from({ length: 100 }, (_, i) => doc(`s${i}`, 0, { message }))];
+
+  const context = (await call('get_log_context', { ...ANCHOR, before: 100 })).json();
+
+  assert.equal(context.more_before, true);
+  assert.match(context.note, /did not fit the size budget/);
+  assert.doesNotMatch(context.note, SAME_TIME_NOTE);
+});
+
+test('reading forwards with before above 0 shows the same-millisecond lines', async () => {
+  const { call } = await connect();
+  const shared = ['s1', 's2', 's3', 's4'].map((id) => doc(id, 1000));
+  fake.docs = [doc('x', 0), ...shared, doc('z', 2000)];
+
+  const first = (await call('get_log_context', { ...ANCHOR, before: 0, after: 2 })).json();
+  const last = first.lines.at(-1).id;
+
+  const skipping = (
+    await call('get_log_context', { ...SEARCH, id: last, before: 0, after: 2 })
+  ).json();
+  assert.equal(skipping.lines.length, 2, 'the line and z: the other two are before it');
+  assert.equal('note' in skipping, false, 'not detected with before: 0');
+
+  const kept = (await call('get_log_context', { ...SEARCH, id: last, before: 1, after: 2 })).json();
+  assert.match(kept.note, SAME_TIME_NOTE);
+});
+
+test('a context over the size budget keeps the lines nearest to the line', async () => {
+  const { call } = await connect();
+  // The lines farthest from the line are short, and would still fit after the cut.
+  const message = (distance: number) => 'x'.repeat(distance > 60 ? 10 : 1900);
+  const older = Array.from({ length: 100 }, (_, i) =>
+    doc(`b${i}`, i - 100, { message: message(100 - i) }),
+  );
+  const newer = Array.from({ length: 100 }, (_, i) =>
+    doc(`a${i}`, i + 1, { message: message(i + 1) }),
+  );
+  fake.docs = [...older, doc('x', 0), ...newer];
+
+  const result = await call('get_log_context', { ...ANCHOR, before: 100, after: 100 });
+  const context = result.json();
+  const ids = context.lines.map((line: { id: string }) => line.id.split('/')[1]);
+  const at = ids.indexOf('x');
+
+  assert.ok(result.text.length < 210_000, `${result.text.length} characters`);
+  assert.ok(at > 30 && at < 100, `${at} lines before`);
+  assert.ok(Math.abs(ids.length - 1 - 2 * at) <= 1, 'as many before as after');
+  assert.deepEqual(
+    ids,
+    [
+      ...Array.from({ length: at }, (_, i) => `b${100 - at + i}`),
+      'x',
+      ...Array.from({ length: ids.length - 1 - at }, (_, i) => `a${i}`),
+    ],
+    'no line left out between the line and the cut',
+  );
+  assert.deepEqual([context.more_before, context.more_after], [true, true]);
+  assert.match(context.note, new RegExp(`only the ${at} before and the \\d+ after`));
 });
 
 test('an expired session is renewed once, transparently', async () => {

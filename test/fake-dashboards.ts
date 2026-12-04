@@ -24,6 +24,8 @@ export type FakeDashboards = {
   rejectionDelaysMs: number[];
   /** Shards reported as failed by every search. */
   failedShards: number;
+  /** The place in `searches` of the only search that reports them. Every search when unset. */
+  failedShardsOnlyAt?: number;
   /** The doc_count_error_upper_bound of every terms aggregation. */
   countError: number;
   /** Answers searches as a cluster that ran out of time does, with what it had. */
@@ -212,12 +214,19 @@ export async function startFakeDashboards(
         return send(403, { message: 'no permissions for [indices:data/read/msearch]' });
       }
 
-      const [header, body] = text
+      // One header line and one body line per search.
+      const lines = text
         .trim()
         .split('\n')
-        .map((line) => JSON.parse(line)) as [Doc, Doc];
-      fake.searches.push({ index: header.index, body });
-      return send(200, { responses: [search(fake, header.index, body)] });
+        .map((line) => JSON.parse(line) as Doc);
+      const responses: Doc[] = [];
+      for (let i = 0; i < lines.length; i += 2) {
+        const header = lines[i]!;
+        const body = lines[i + 1]!;
+        fake.searches.push({ index: header.index, body });
+        responses.push(search(fake, header.index, body));
+      }
+      return send(200, { responses });
     }
 
     send(404, { message: 'Not Found' });
@@ -253,7 +262,7 @@ export async function startFakeDashboards(
 
 /**
  * Evaluates the parts of a search that the server's paging and trace lookup rely on:
- * epoch_millis ranges, match_phrase, must_not ids, sort order and size.
+ * epoch_millis ranges, match_phrase, ids, must_not ids, sort order and size.
  * query_string and date-math ranges are recorded but match everything.
  * Aggregations: min, max, terms, missing, and auto_date_histogram in one-minute
  * buckets. Like a cluster, they fail on a field of the wrong type. A document with
@@ -286,10 +295,13 @@ function search(fake: FakeDashboards, index: string, body: Doc): Doc {
       body.query.bool.must.every((clause: Doc) => matches(doc, clause, millis(doc))),
     );
 
+  const failsHere =
+    fake.failedShardsOnlyAt === undefined || fake.failedShardsOnlyAt === fake.searches.length - 1;
+  const failed = failsHere ? fake.failedShards : 0;
   const shards = {
     total: 3,
-    failed: fake.failedShards,
-    failures: fake.failedShards ? [{ reason: { reason: 'failed to create query' } }] : [],
+    failed,
+    failures: failed ? [{ reason: { reason: 'failed to create query' } }] : [],
   };
 
   if (countsOnly) {
@@ -484,9 +496,14 @@ function matches(doc: StoredDoc, clause: Doc, millis: number): boolean {
     return actual === value;
   }
 
+  if (clause.ids) {
+    return clause.ids.values.includes(doc._id);
+  }
+
   const bounds = clause.range && (Object.values(clause.range)[0] as Doc);
   if (bounds?.format === 'epoch_millis') {
     return (
+      (bounds.gt === undefined || millis > bounds.gt) &&
       (bounds.gte === undefined || millis >= bounds.gte) &&
       (bounds.lte === undefined || millis <= bounds.lte)
     );

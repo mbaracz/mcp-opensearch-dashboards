@@ -117,15 +117,25 @@ export class Dashboards {
   }
 
   async search(search: Search, signal?: AbortSignal): Promise<Page> {
+    return (await this.searchAll([search], signal))[0]!;
+  }
+
+  /**
+   * Several searches in one request. The pages come back in the order of the searches.
+   */
+  async searchAll(searches: Search[], signal?: AbortSignal): Promise<Page[]> {
+    const timeoutMs = this.#clusterTimeoutMs();
     const body = await this.#msearch(
-      msearchBody(search, this.source.time_field, this.#clusterTimeoutMs()),
+      searches.map((search) => msearchBody(search, this.source.time_field, timeoutMs)).join(''),
       signal,
     );
 
-    const page = parsePage(body, this.source, search.pattern);
-    const next = nextCursor(search, page);
+    return searches.map((search, index) => {
+      const page = parsePage(body, this.source, search.pattern, index);
+      const next = nextCursor(search, page);
 
-    return next ? { ...page, next } : page;
+      return next ? { ...page, next } : page;
+    });
   }
 
   /**

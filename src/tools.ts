@@ -1,17 +1,21 @@
 import type { Source } from './config.ts';
 import type { Dashboards, Field } from './dashboards.ts';
 import { DashboardsError, NotFoundError } from './errors.ts';
+import { findField } from './fields.ts';
 import {
+  DEFAULT_CONTEXT,
   DEFAULT_SEARCH,
   DEFAULT_TRACE,
+  MAX_CONTEXT,
   MAX_LINES,
+  type GetLogContextArgs,
   type GetTraceArgs,
   type ListFieldsArgs,
   type SearchLogsArgs,
   type SummarizeLogsArgs,
 } from './inputs.ts';
-import { fitResult, pageCounts, type CursorStore } from './paging.ts';
-import { timeRange, type Search } from './search.ts';
+import { fitResult, MAX_RESULT_CHARS, pageCounts, type CursorStore } from './paging.ts';
+import { isTimestamp, timeRange, type Hit, type Search } from './search.ts';
 import { countableField, parseSummary, summaryAggs, type TopValues } from './summary.ts';
 import { groupTrace, toLine } from './trace.ts';
 
@@ -388,5 +392,157 @@ export async function getTrace(
     ...times,
     flow,
     namespaces,
+  };
+}
+
+export async function getLogContext(
+  dashboards: Dashboards,
+  args: GetLogContextArgs,
+  signal: AbortSignal,
+) {
+  const { fields, time_field } = dashboards.source;
+
+  // An index name has no slash, a document id may have one. A line is in one index,
+  // so a pattern or a list in its place is not an id that a tool returned.
+  const slash = args.id.indexOf('/');
+  const index = args.id.slice(0, slash);
+  const docId = args.id.slice(slash + 1);
+  if (slash < 1 || !docId || /[*,]/.test(index)) {
+    throw new DashboardsError(
+      `'${args.id}' is not the id of a log line. Use the id of a line from search_logs ` +
+        'or get_trace, which has the form <index>/<document id>.',
+    );
+  }
+
+  const found = await dashboards.search(
+    {
+      pattern: index,
+      must: [{ ids: { values: [docId] } }],
+      size: 1,
+      oldestFirst: false,
+    },
+    signal,
+  );
+  const anchor = found.hits[0];
+
+  if (!anchor) {
+    // Not finding it on a cluster that answered only in part proves nothing.
+    const caveat = found.incomplete
+      ? ` The result is incomplete: ${found.incomplete}. The line may still exist.`
+      : '';
+
+    throw new DashboardsError(
+      `No log line with id ${args.id} was found. Ids come from search_logs or get_trace.${caveat}`,
+    );
+  }
+
+  const at = anchor.sortValue;
+  if (!isTimestamp(at)) {
+    throw new DashboardsError(
+      `The line ${args.id} has no usable time in ${time_field}, so the lines around it ` +
+        'cannot be found.',
+    );
+  }
+
+  // The field that holds the value in this line is the one the neighbours are filtered on.
+  const usable = new Map<string, { field: string; value: string }>();
+  for (const part of ['pod', 'app', 'namespace'] as const) {
+    const held = findField(anchor.document, fields[part]);
+    if (held?.value) {
+      usable.set(part, held);
+    }
+  }
+
+  const scope = args.scope ?? (usable.has('pod') ? 'pod' : usable.has('app') ? 'app' : 'all');
+  const filter = usable.get(scope);
+
+  if (scope !== 'all' && !filter) {
+    throw new DashboardsError(
+      `The line ${args.id} has no ${scope} (looked in the fields ${fields[scope].join(', ')}). ` +
+        `Scopes that work for it: ${[...usable.keys(), 'all'].join(', ')}.`,
+    );
+  }
+
+  // match_phrase, as for a trace id: the field may be a keyword or analysed text.
+  const must = filter ? [{ match_phrase: { [filter.field]: filter.value } }] : [];
+  const size = (lines: number | undefined) => Math.min(lines ?? DEFAULT_CONTEXT, MAX_CONTEXT);
+
+  const pages = await dashboards.searchAll(
+    [
+      // A page that continues from the anchor: its time or older, without the anchor itself.
+      {
+        pattern: args.index_pattern,
+        must,
+        size: size(args.before),
+        oldestFirst: false,
+        cursor: { at, seen: [anchor.docId] },
+      },
+      {
+        pattern: args.index_pattern,
+        must: [...must, { range: { [time_field]: { gt: at, format: 'epoch_millis' } } }],
+        size: size(args.after),
+        oldestFirst: true,
+      },
+    ],
+    signal,
+  );
+  const before = pages[0]!;
+  const after = pages[1]!;
+
+  // Both pages start next to the anchor.
+  // Taking a line from each in turn keeps the nearest ones when the budget runs out.
+  const kept: [Hit[], Hit[]] = [[], []];
+  let chars = JSON.stringify(toLine(anchor)).length;
+  let wasCut = false;
+
+  for (let i = 0; i < Math.max(before.hits.length, after.hits.length) && !wasCut; i++) {
+    for (const [side, hits] of [before.hits, after.hits].entries()) {
+      const hit = hits[i];
+      if (!hit) {
+        continue;
+      }
+
+      chars += JSON.stringify(toLine(hit)).length;
+      if (chars > MAX_RESULT_CHARS) {
+        wasCut = true;
+        break;
+      }
+      kept[side]!.push(hit);
+    }
+  }
+
+  const notes: string[] = [];
+  const incomplete = found.incomplete ?? before.incomplete ?? after.incomplete;
+  if (incomplete) {
+    notes.push(`Incomplete result: ${incomplete}.`);
+  }
+  // Lines of that millisecond that were left out are before every line returned, so a
+  // call with the id of the first line would only shuffle them. Whether the lines left
+  // out share it is not known without reading one more. After a cut, `before` is not why.
+  const moreBefore = before.total > kept[0].length;
+  if (moreBefore && !wasCut && kept[0].at(-1)?.sortValue === at) {
+    notes.push(
+      'Every line before the line shares its timestamp, and there are more. Lines of ' +
+        'that timestamp may be left out, and a call with the id of the first line may ' +
+        'return the same lines again. Raise `before` to read past that timestamp.',
+    );
+  }
+  if (wasCut) {
+    notes.push(
+      `The lines did not fit the size budget: only the ${kept[0].length} before and the ` +
+        `${kept[1].length} after that are nearest to the line are returned.`,
+    );
+  }
+
+  return {
+    scope: filter ? { by: scope, ...filter } : { by: scope },
+    more_before: moreBefore,
+    more_after: after.total > kept[1].length,
+    ...(notes.length > 0 ? { note: notes.join(' ') } : {}),
+    lines: [
+      ...kept[0].reverse().map((hit) => toLine(hit)),
+      { ...toLine(anchor), anchor: true },
+      ...kept[1].map((hit) => toLine(hit)),
+    ],
   };
 }

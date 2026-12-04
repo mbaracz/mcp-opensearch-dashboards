@@ -3,6 +3,8 @@ import { z } from 'zod';
 export const MAX_LINES = 1_000;
 export const DEFAULT_SEARCH = 100;
 export const DEFAULT_TRACE = 200;
+export const MAX_CONTEXT = 100;
+export const DEFAULT_CONTEXT = 20;
 
 export const sourceArg = z.string().describe('Source name from list_sources.');
 
@@ -81,6 +83,30 @@ export const getTraceInput = {
   cursor: cursorArg,
 };
 
+const contextArg = (side: string) =>
+  z
+    .number()
+    .int()
+    .min(0)
+    .optional()
+    .describe(`Lines ${side} the line (default ${DEFAULT_CONTEXT}, max ${MAX_CONTEXT}).`);
+
+export const getLogContextInput = {
+  source: sourceArg,
+  index_pattern: indexPatternArg,
+  id: z.string().describe('The id of a log line from search_logs or get_trace.'),
+  before: contextArg('before'),
+  after: contextArg('after'),
+  scope: z
+    .enum(['pod', 'app', 'namespace', 'all'])
+    .optional()
+    .describe(
+      'Which lines count as neighbours: those of the same pod, app or namespace as the ' +
+        'line, or all lines of the index pattern. Default: pod when the line has one, ' +
+        'otherwise app, otherwise all.',
+    ),
+};
+
 const MAX_TOP_FIELDS = 10;
 
 export const summarizeLogsInput = {
@@ -109,3 +135,4 @@ export type ListFieldsArgs = Args<typeof listFieldsInput>;
 export type SearchLogsArgs = Args<typeof searchLogsInput>;
 export type SummarizeLogsArgs = Args<typeof summarizeLogsInput>;
 export type GetTraceArgs = Args<typeof getTraceInput>;
+export type GetLogContextArgs = Args<typeof getLogContextInput>;

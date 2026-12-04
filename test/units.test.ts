@@ -401,6 +401,7 @@ test('a trace is grouped by namespace, then app, in order of first appearance', 
   assert.equal(orders?.first, 't1005');
   assert.equal(orders?.last, 't1020');
   assert.deepEqual(orders?.logs[0], {
+    id: 'i/1005',
     time: 't1005',
     level: 'INFO',
     message: '--> POST /api/orders',

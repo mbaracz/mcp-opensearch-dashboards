@@ -57,15 +57,25 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
 }
 
 export function resolveField(doc: unknown, candidates: readonly string[]): string | undefined {
-  for (const path of candidates) {
-    const value = getField(doc, path);
+  return findField(doc, candidates)?.value;
+}
+
+/**
+ * The first candidate that has a value in the document, and that value.
+ */
+export function findField(
+  doc: unknown,
+  candidates: readonly string[],
+): { field: string; value: string } | undefined {
+  for (const field of candidates) {
+    const value = getField(doc, field);
 
     // An object means the name matched a parent, as "log" does in an ECS document.
     if (value === undefined || value === null || typeof value === 'object') {
       continue;
     }
 
-    return String(value);
+    return { field, value: String(value) };
   }
 
   return undefined;
