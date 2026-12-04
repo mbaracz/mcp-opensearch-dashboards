@@ -4,7 +4,7 @@ import { nextCursor, type Cursor, type Hit, type Page, type Search } from './sea
 import { toLine } from './trace.ts';
 
 // About 50k tokens. A result stops growing here, though a single larger line still goes out whole.
-const MAX_RESULT_CHARS = 200_000;
+export const MAX_RESULT_CHARS = 200_000;
 
 // A cursor lists the lines already returned for its timestamp, and every next request excludes them.
 const MAX_CURSOR_IDS = 10_000;

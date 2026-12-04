@@ -104,6 +104,19 @@ async function checkTools(): Promise<void> {
     assert.equal(trace.total, 13, 'lines of the trace');
     assert.deepEqual(namespaces, ['edge', 'shop', 'payments', 'risk']);
 
+    // Newest first: the three errors of the one fraud-check pod for order 123, a second apart.
+    const scored = await call('search_logs', {
+      ...logs,
+      query: '"Cannot score order 123"',
+      from: 'now-1h',
+    });
+    const [newest, middle, oldest] = scored.logs.map((line: { id: string }) => line.id);
+    const context = await call('get_log_context', { ...logs, id: middle, before: 1, after: 1 });
+    const around = context.lines.map((line: { id: string }) => line.id);
+    assert.equal(context.scope.by, 'pod', 'the pod of the line by default');
+    assert.deepEqual(around, [oldest, middle, newest], 'the neighbours in that pod');
+    assert.equal(context.lines[1].anchor, true);
+
     const page = { ...logs, from: 'now-1h', limit: 5 };
     const first = await call('search_logs', page);
     const second = await call('search_logs', { ...page, cursor: first.next_cursor });

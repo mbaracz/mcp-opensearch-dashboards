@@ -7,8 +7,11 @@ const ERROR_LEVEL = /^(error|fatal|critical)$/i;
 
 export type Line = Row & { source?: unknown };
 
-/** A line inside a trace group, without what the group already says. */
-export type TraceLine = Omit<Line, 'id' | 'namespace' | 'app' | 'trace_id' | 'source'>;
+/**
+ * A line inside a trace group, without what the group already says.
+ * It keeps its id, which get_log_context takes.
+ */
+export type TraceLine = Omit<Line, 'namespace' | 'app' | 'trace_id' | 'source'>;
 
 /**
  * Text from a log, cut at a limit. The limit counts code points, so a cut never
@@ -43,7 +46,7 @@ export function toLine(hit: Hit, includeSource = false): Line {
 }
 
 function toTraceLine(hit: Hit): TraceLine {
-  const { id, namespace, app, trace_id, ...rest } = toLine(hit);
+  const { namespace, app, trace_id, ...rest } = toLine(hit);
   return rest;
 }
 
