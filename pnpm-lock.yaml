@@ -26,7 +26,7 @@ importers:
         version: 26.6.11
       prettier:
         specifier: ^3.10.1
-        version: 3.10.1
+        version: 3.10.2
       typescript:
         specifier: ^7.0.2
         version: 7.0.2
@@ -423,8 +423,8 @@ packages:
     resolution: {integrity: sha512-vCc54+qyIfKC5e2UN28AZKElwqjLINgiIV3RKI8pDu93TjaAJoB3QrgMzEBouy8yOKsXVXdAinO1QArJf9x5WA==}
     engines: {node: '>=16.20.0'}
 
-  prettier@3.10.1:
-    resolution: {integrity: sha512-70vp3ZUYoPlFbF9uiTdXHUUCGEIp7d4+6p+8DYbkm2jP7x/3i/paXVF6dopSI3zd/CEitrZN1rc4i85xWmmXlg==}
+  prettier@3.10.2:
+    resolution: {integrity: sha512-VQGIFOC0JNYLvfT57+Tre9wvgpc1Njx0JcnTDwRD6IFQGPTfPMghvi2A7gSwa/I0emKTK4KpBIN4mWYHyCDNDQ==}
     engines: {node: '>=14'}
     hasBin: true
 
@@ -887,7 +887,7 @@ snapshots:
 
   pkce-challenge@5.0.2: {}
 
-  prettier@3.10.1: {}
+  prettier@3.10.2: {}
 
   proxy-addr@2.0.8:
     dependencies:
