@@ -1,4 +1,6 @@
 import assert from 'node:assert/strict';
+import { createServer as createWebServer } from 'node:http';
+import type { AddressInfo } from 'node:net';
 import { after, before, beforeEach, mock, test } from 'node:test';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
@@ -24,10 +26,13 @@ before(async () => {
 });
 
 after(async () => {
-  for (const closable of open) {
-    await closable.close();
-  }
-  await fake.close();
+  // Every one gets its turn: one that fails to close must not keep the run from ending.
+  const closed = await Promise.allSettled([...open, fake].map((closable) => closable.close()));
+
+  assert.deepEqual(
+    closed.filter(({ status }) => status === 'rejected'),
+    [],
+  );
 });
 
 beforeEach(() => {
@@ -38,7 +43,19 @@ beforeEach(() => {
   fake.forbidSearch = false;
   fake.redirectTo = undefined;
   fake.delayMs = 0;
+  fake.password = PASSWORD;
+  fake.loginForm = true;
+  fake.multitenancy = true;
+  fake.prefersGlobalTenant = false;
+  fake.aggregationView = false;
+  fake.privateTenant = true;
+  fake.forbidLogin = false;
+  fake.clusterError = undefined;
+  fake.blockedPath = undefined;
+  fake.blockedWith = undefined;
+  fake.hidesReasons = false;
   fake.rejectionDelaysMs = [];
+  fake.refusalsOfNamedTenant = 0;
   fake.failedShards = 0;
   fake.failedShardsOnlyAt = undefined;
   fake.countError = 0;
@@ -47,7 +64,6 @@ beforeEach(() => {
   fake.textSortValues = false;
   fake.sentinelSortValues = false;
   fake.stallBody = false;
-  fake.forbidLogin = false;
 });
 
 type ConnectOptions = { env?: NodeJS.ProcessEnv; url?: string; extra?: string };
@@ -80,7 +96,7 @@ async function connect(options: ConnectOptions = {}) {
     return { error: result.isError === true, text, json: () => JSON.parse(text) };
   };
 
-  return { client, call };
+  return { client, call, server };
 }
 
 const SEARCH = { source: 'dev', index_pattern: 'logs-*' };
@@ -154,14 +170,91 @@ test('concurrent calls share one login', async () => {
 
   assert.deepEqual(first.json(), ['app-*', 'logs-*']);
   assert.equal(fake.logins, loginsBefore + 1);
-  assert.equal(fake.tenants.at(-1), '');
+  assert.equal(fake.selectedTenants.at(-1), '');
 });
 
-test('the private tenant is selected when configured', async () => {
+test('the private tenant is selected in the session and named with every request', async () => {
   const { call } = await connect({ extra: 'tenant = "private"' });
-  await call('list_index_patterns', { source: 'dev' });
+  // Left alone, this Dashboards reads the global tenant.
+  fake.prefersGlobalTenant = true;
+  const requestsBefore = fake.namedTenants.length;
 
-  assert.equal(fake.tenants.at(-1), '__user__');
+  const result = await call('list_index_patterns', { source: 'dev' });
+
+  assert.deepEqual(result.json(), ['private-*']);
+  assert.equal(fake.selectedTenants.at(-1), '__user__');
+  // Only selected, it would reach the cluster with some requests and not with others.
+  assert.deepEqual(new Set(fake.namedTenants.slice(requestsBefore)), new Set(['__user__']));
+  assert.deepEqual(new Set(fake.clusterTenants.slice(requestsBefore)), new Set(['__user__']));
+});
+
+test('the private tenant goes unnamed where Dashboards cannot take its name next to a cookie', async () => {
+  const { call } = await connect({ extra: 'tenant = "private"' });
+  fake.prefersGlobalTenant = true;
+  fake.aggregationView = true;
+
+  const patterns = await call('list_index_patterns', { source: 'dev' });
+  const lines = await call('search_logs', { ...SEARCH, from: 'now-1h' });
+
+  // The session goes by the tenant that it selected.
+  assert.deepEqual(patterns.json(), ['private-*']);
+  assert.equal(lines.error, false, lines.text);
+
+  // The next login finds a Dashboards that takes the name, and uses it again.
+  fake.aggregationView = false;
+  fake.expireSessions();
+
+  await call('list_index_patterns', { source: 'dev' });
+  assert.equal(fake.namedTenants.at(-1), '__user__');
+});
+
+test('the private tenant goes unnamed where Dashboards runs it as another tenant', async () => {
+  const { call } = await connect({ extra: 'tenant = "private"' });
+  fake.privateTenant = false;
+
+  const patterns = await call('list_index_patterns', { source: 'dev' });
+
+  assert.deepEqual(patterns.json(), ['app-*', 'logs-*']);
+  assert.equal(fake.selectedTenants.at(-1), '__user__');
+  // With the name, the cluster would be asked for the private tenant after all, and could
+  // hand it to a request that runs side by side.
+  assert.equal(fake.namedTenants.at(-1), undefined);
+});
+
+test('a login does not fail where the name of the private tenant cannot be tried', async () => {
+  // A proxy answers that request itself, redirects it, or cuts the connection.
+  for (const blockedWith of [undefined, 'redirect', 'reset'] as const) {
+    const { call } = await connect({ extra: 'tenant = "private"' });
+    fake.prefersGlobalTenant = true;
+    fake.blockedPath = '/api/v1/auth/authinfo';
+    fake.blockedWith = blockedWith;
+
+    const patterns = await call('list_index_patterns', { source: 'dev' });
+
+    assert.equal(patterns.text, '["private-*"]', `blocked with: ${blockedWith ?? 'a 404'}`);
+    assert.equal(fake.namedTenants.at(-1), undefined);
+  }
+});
+
+test('a session in the global tenant asks the cluster for no other, not even to select it', async () => {
+  const { call } = await connect();
+  const askedBefore = fake.clusterTenants.length;
+
+  await call('list_index_patterns', { source: 'dev' });
+  await call('search_logs', { ...SEARCH, from: 'now-1h' });
+
+  // Left alone, the request that selects the tenant runs in the private one, and the
+  // cluster can hand that tenant to another session of the same user.
+  assert.deepEqual(new Set(fake.clusterTenants.slice(askedBefore)), new Set(['']));
+});
+
+test('a Dashboards without tenants has none to select', async () => {
+  const { call } = await connect();
+  fake.multitenancy = false;
+
+  const result = await call('list_index_patterns', { source: 'dev' });
+
+  assert.deepEqual(result.json(), ['app-*', 'logs-*']);
 });
 
 test('list_fields names the raw field behind each part of a log line', async () => {
@@ -1650,13 +1743,13 @@ test('a missing password variable is named in the error', async () => {
 
 test('an unresolved ${VAR} placeholder is not sent as a password', async () => {
   const { call } = await connect({ env: { PW: '${OSD_MCP_PASSWORD}' } });
-  const attemptsBefore = fake.loginAttempts;
+  const seenBefore = fake.passwordsSeen;
 
   const result = await call('list_index_patterns', { source: 'dev' });
 
   assert.ok(result.error);
   assert.match(result.text, /PW holds an unresolved placeholder/);
-  assert.equal(fake.loginAttempts, attemptsBefore);
+  assert.equal(fake.passwordsSeen, seenBefore);
 });
 
 test('a wrong password is reported, and a corrected one works without a restart', async () => {
@@ -1666,6 +1759,7 @@ test('a wrong password is reported, and a corrected one works without a restart'
   const rejected = await call('list_index_patterns', { source: 'dev' });
   assert.ok(rejected.error);
   assert.match(rejected.text, /wrong user name or password/);
+  assert.match(rejected.text, /A single sign-on login does not work/);
 
   env.PW = PASSWORD;
   const accepted = await call('list_index_patterns', { source: 'dev' });
@@ -1674,7 +1768,7 @@ test('a wrong password is reported, and a corrected one works without a restart'
 
 test('a rejected password is not sent again with every call', async () => {
   const { call } = await connect({ env: { PW: 'wrong' } });
-  const attemptsBefore = fake.loginAttempts;
+  const seenBefore = fake.passwordsSeen;
 
   const first = await call('list_index_patterns', { source: 'dev' });
   assert.match(first.text, /wrong user name or password/);
@@ -1684,20 +1778,528 @@ test('a rejected password is not sent again with every call', async () => {
     assert.match(later.text, /rejected before and is not sent again.*restart the server/);
   }
 
-  assert.equal(fake.loginAttempts, attemptsBefore + 1);
+  assert.equal(fake.passwordsSeen, seenBefore + 1);
+});
+
+test('calls made side by side try a wrong password once', async () => {
+  const { call } = await connect({ env: { PW: 'wrong' } });
+  const seenBefore = fake.passwordsSeen;
+
+  const results = await Promise.all([
+    call('list_index_patterns', { source: 'dev' }),
+    call('list_fields', SEARCH),
+    call('search_logs', { ...SEARCH, from: 'now-1h' }),
+  ]);
+
+  assert.deepEqual(
+    results.map((result) => result.error),
+    [true, true, true],
+  );
+  assert.equal(fake.passwordsSeen, seenBefore + 1);
+});
+
+test('calls made side by side all go out at once after the login', async () => {
+  const { call } = await connect();
+  await call('list_index_patterns', { source: 'dev' });
+
+  fake.delayMs = 100;
+  fake.peak = 0;
+  const results = await Promise.all([
+    call('list_index_patterns', { source: 'dev' }),
+    call('list_fields', SEARCH),
+    call('search_logs', { ...SEARCH, from: 'now-1h' }),
+  ]);
+
+  assert.deepEqual(
+    results.map((result) => result.error),
+    [false, false, false],
+  );
+  assert.equal(fake.peak, 3);
+});
+
+test('calls made side by side give up together when Dashboards does not answer', async () => {
+  // A Dashboards of its own: it answers the abandoned login after the test has ended, and
+  // the shared one would count that login in a later test.
+  const slow = await startFakeDashboards();
+  open.push(slow);
+  slow.delayMs = 1300;
+
+  const { call } = await connect({ url: slow.url });
+
+  const started = Date.now();
+  const results = await Promise.all([
+    call('list_index_patterns', { source: 'dev' }),
+    call('list_fields', SEARCH),
+    call('search_logs', { ...SEARCH, from: 'now-1h' }),
+  ]);
+
+  for (const result of results) {
+    assert.match(result.text, /did not answer within 1000 ms/);
+  }
+  // One after the other they would take three timeouts.
+  assert.ok(Date.now() - started < 2000);
 });
 
 test('a 403 at login is reported as it is and tried again on the next call', async () => {
+  // With a reason, and without one, as a firewall in front of Dashboards answers.
+  for (const hidesReasons of [false, true]) {
+    const { call } = await connect();
+    fake.forbidLogin = true;
+    fake.hidesReasons = hidesReasons;
+
+    const blocked = await call('list_index_patterns', { source: 'dev' });
+    assert.ok(blocked.error);
+    assert.match(blocked.text, hidesReasons ? /login failed: HTTP 403/ : /Too many requests/);
+
+    fake.forbidLogin = false;
+    const later = await call('list_index_patterns', { source: 'dev' });
+    assert.equal(later.error, false, later.text);
+  }
+});
+
+test('without a login form the user name and password go with every request', async () => {
   const { call } = await connect();
-  fake.forbidLogin = true;
+  fake.loginForm = false;
+  const [loginsBefore, askedBefore] = [fake.logins, fake.clusterTenants.length];
+  const cookiesBefore = fake.cookiesWithoutForm;
 
-  const blocked = await call('list_index_patterns', { source: 'dev' });
-  assert.ok(blocked.error);
-  assert.match(blocked.text, /login failed: HTTP 403 .*Too many requests/);
+  const patterns = await call('list_index_patterns', { source: 'dev' });
+  const lines = await call('search_logs', { ...SEARCH, from: 'now-1h' });
 
-  fake.forbidLogin = false;
+  assert.deepEqual(patterns.json(), ['app-*', 'logs-*']);
+  assert.equal(lines.error, false, lines.text);
+  assert.equal(fake.logins, loginsBefore);
+  // There is no session to select the tenant in, so every request names it.
+  assert.deepEqual(new Set(fake.clusterTenants.slice(askedBefore)), new Set(['']));
+  // With OpenID Connect the cookie of such a request is refused when it comes back alone.
+  assert.equal(fake.cookiesWithoutForm, cookiesBefore);
+});
+
+test('without a login form the private tenant is named as well', async () => {
+  const { call } = await connect({ extra: 'tenant = "private"' });
+  fake.loginForm = false;
+  fake.prefersGlobalTenant = true;
+
+  const result = await call('list_index_patterns', { source: 'dev' });
+
+  assert.deepEqual(result.json(), ['private-*']);
+  assert.equal(fake.clusterTenants.at(-1), '__user__');
+});
+
+test('without a login form and without tenants the global tenant is not named', async () => {
+  const { call } = await connect();
+  fake.loginForm = false;
+  fake.multitenancy = false;
+
+  const result = await call('list_index_patterns', { source: 'dev' });
+
+  // Such a Dashboards hands the name on to the cluster, which refuses it.
+  assert.deepEqual(result.json(), ['app-*', 'logs-*']);
+  assert.equal(fake.clusterTenants.at(-1), '');
+});
+
+test('a request that the cluster refuses for its tenant by mistake is sent again', async () => {
+  const { call } = await connect();
+  fake.loginForm = false;
+  await call('list_index_patterns', { source: 'dev' });
+
+  fake.refusalsOfNamedTenant = 2;
+  const result = await call('list_index_patterns', { source: 'dev' });
+
+  assert.deepEqual(result.json(), ['app-*', 'logs-*']);
+  assert.equal(fake.refusalsOfNamedTenant, 0);
+});
+
+test('a request refused three times is reported, and the tenant stays named', async () => {
+  const { call } = await connect();
+  fake.loginForm = false;
+  await call('list_index_patterns', { source: 'dev' });
+
+  fake.refusalsOfNamedTenant = 3;
+  const refused = await call('list_index_patterns', { source: 'dev' });
+  assert.ok(refused.error);
+  assert.match(refused.text, /HTTP 403 .*user 'reader' probably lacks the permission/);
+
+  // Dropping the name would make Dashboards pick the private tenant without a word.
   const later = await call('list_index_patterns', { source: 'dev' });
-  assert.equal(later.error, false, later.text);
+  assert.deepEqual(later.json(), ['app-*', 'logs-*']);
+});
+
+test('without a login form a refusal is final where no global tenant is named', async () => {
+  const { call } = await connect({ extra: 'tenant = "private"' });
+  fake.loginForm = false;
+  await call('list_index_patterns', { source: 'dev' });
+
+  fake.forbidSearch = true;
+  const seenBefore = fake.passwordsSeen;
+  const result = await call('search_logs', { ...SEARCH, from: 'now-1h' });
+
+  assert.match(result.text, /HTTP 403 .*no permissions for \[indices:data\/read\/msearch]/);
+  assert.equal(fake.passwordsSeen, seenBefore + 1);
+});
+
+test('without a login form calls made side by side try a wrong password once', async () => {
+  const { call } = await connect({ env: { PW: 'wrong' } });
+  fake.loginForm = false;
+  const seenBefore = fake.passwordsSeen;
+
+  const results = await Promise.all([
+    call('list_index_patterns', { source: 'dev' }),
+    call('list_fields', SEARCH),
+    call('search_logs', { ...SEARCH, from: 'now-1h' }),
+  ]);
+
+  for (const result of results) {
+    assert.match(result.text, /wrong user name or password/);
+  }
+  assert.equal(fake.passwordsSeen, seenBefore + 1);
+});
+
+test('with a login form a password that stops working is not sent again', async () => {
+  // The session carries the password, and the cluster checks it with every request. Where
+  // Dashboards has no multitenancy, it answers a rejected one with a 500 and not a 401.
+  for (const multitenancy of [true, false]) {
+    const { call } = await connect();
+    fake.multitenancy = multitenancy;
+    fake.password = PASSWORD;
+    const patterns = () => call('list_index_patterns', { source: 'dev' });
+
+    assert.equal((await patterns()).error, false);
+
+    fake.password = 'changed';
+    const seenBefore = fake.passwordsSeen;
+
+    const first = await patterns();
+    assert.match(first.text, /wrong user name or password/, `multitenancy: ${multitenancy}`);
+    assert.match((await patterns()).text, /rejected before and is not sent again/);
+    // Once with the session, and once at the login that followed.
+    assert.equal(fake.passwordsSeen, seenBefore + 2);
+  }
+});
+
+test('a server error is tried once more only where a session can be behind it', async () => {
+  for (const loginForm of [true, false]) {
+    const { call } = await connect();
+    fake.loginForm = loginForm;
+    fake.failFields = true;
+    const readsBefore = fake.fieldReads;
+
+    const result = await call('list_fields', SEARCH);
+
+    assert.match(result.text, /HTTP 500/);
+    assert.equal(fake.fieldReads, readsBefore + (loginForm ? 2 : 1), `login form: ${loginForm}`);
+  }
+});
+
+test('without a login form a password that stops working is not sent again', async () => {
+  const { call } = await connect();
+  fake.loginForm = false;
+  await call('list_index_patterns', { source: 'dev' });
+
+  // The password was changed on the cluster while the server was running.
+  fake.password = 'changed';
+  const seenBefore = fake.passwordsSeen;
+
+  const underWay = await Promise.all([
+    call('list_index_patterns', { source: 'dev' }),
+    call('list_fields', SEARCH),
+    call('search_logs', { ...SEARCH, from: 'now-1h' }),
+  ]);
+  for (const result of underWay) {
+    assert.match(result.text, /wrong user name or password/);
+  }
+
+  const later = await call('list_index_patterns', { source: 'dev' });
+  assert.match(later.text, /rejected before and is not sent again/);
+  // Every call that was under way took the password along, and none after them.
+  assert.equal(fake.passwordsSeen, seenBefore + 3);
+});
+
+test('a password that Dashboards could not get checked is sent again with the next call', async () => {
+  // Dashboards answers 401 then too, and names the reason: no cluster, or a late answer.
+  const rounds = [
+    ['at the login', 'No Living connections'],
+    ['after the login', 'Request Timeout after 30000ms'],
+  ] as const;
+
+  for (const loginForm of [true, false]) {
+    const { call } = await connect();
+    fake.loginForm = loginForm;
+    const patterns = () => call('list_index_patterns', { source: 'dev' });
+
+    for (const [when, error] of rounds) {
+      const where = `login form: ${loginForm}, ${when}`;
+
+      fake.clusterError = error;
+      const during = await patterns();
+      assert.ok(during.error, where);
+      assert.ok(during.text.includes('HTTP 401 ') && during.text.includes(error), during.text);
+
+      fake.clusterError = undefined;
+      const after = await patterns();
+      assert.deepEqual(after.json(), ['app-*', 'logs-*'], where);
+    }
+  }
+});
+
+test('a rejected password is not sent again where a proxy removes the reason', async () => {
+  for (const loginForm of [true, false]) {
+    const { call } = await connect({ env: { PW: 'wrong' } });
+    fake.loginForm = loginForm;
+    fake.hidesReasons = true;
+    const seenBefore = fake.passwordsSeen;
+
+    const first = await call('list_index_patterns', { source: 'dev' });
+    assert.match(first.text, /wrong user name or password/, `login form: ${loginForm}`);
+
+    const later = await call('list_index_patterns', { source: 'dev' });
+    assert.match(later.text, /rejected before and is not sent again/);
+    assert.equal(fake.passwordsSeen, seenBefore + 1);
+  }
+});
+
+test('a 404 from a proxy is not taken for a Dashboards without tenants', async () => {
+  // The route that tells whether Dashboards has tenants, with a login form and without.
+  const routes = [
+    { loginForm: true, path: '/api/v1/multitenancy/tenant', error: /could not select the global/ },
+    { loginForm: false, path: '/api/v1/multitenancy/info', error: /login failed: HTTP 404/ },
+  ];
+
+  for (const { loginForm, path, error } of routes) {
+    const { call } = await connect();
+    fake.loginForm = loginForm;
+    const patterns = () => call('list_index_patterns', { source: 'dev' });
+
+    // Taken for one, it would leave the source in the tenant that Dashboards prefers.
+    fake.blockedPath = path;
+    const blocked = await patterns();
+    assert.match(blocked.text, error);
+    assert.match(blocked.text, /A proxy in front of Dashboards must pass the osd-name header on/);
+
+    fake.blockedPath = undefined;
+    const later = await patterns();
+    assert.deepEqual(later.json(), ['app-*', 'logs-*'], `login form: ${loginForm}`);
+  }
+});
+
+test('a login that a proxy in front of Dashboards refuses is not reported as a wrong password', async () => {
+  // As oauth2-proxy answers a request that comes without its session.
+  const proxy = createWebServer((req, res) => {
+    req.resume();
+    res.writeHead(401, { 'content-type': 'application/json' }).end('{}');
+  });
+  await new Promise<void>((ready) => proxy.listen(0, '127.0.0.1', ready));
+  open.push({ close: async () => void proxy.close() });
+
+  const { port } = proxy.address() as AddressInfo;
+  const { call } = await connect({ url: `http://127.0.0.1:${port}` });
+
+  const first = await call('list_index_patterns', { source: 'dev' });
+  assert.match(first.text, /a proxy in front of Dashboards asks for a login of its own/);
+  assert.doesNotMatch(first.text, /: wrong user name or password/);
+
+  // It can also be a wrong password behind a proxy that removes the header.
+  const later = await call('list_index_patterns', { source: 'dev' });
+  assert.match(later.text, /rejected before and is not sent again/);
+});
+
+test('a challenge in a 401 is no reason to send the password again', async () => {
+  // A proxy can put a challenge of its own into an answer of Dashboards, or answer itself.
+  const rejected = '{"statusCode":401,"error":"Unauthorized","message":"Authentication Exception"}';
+  const outage = '{"statusCode":401,"error":"Unauthorized","message":"No Living connections"}';
+  const answers = [
+    {
+      challenge: 'X-Security-IdP realm="OpenSearch Security"',
+      loginForm: true,
+      name: 'behind',
+      body: rejected,
+      error: /wrong user name or password/,
+    },
+    {
+      challenge: 'Negotiate',
+      loginForm: true,
+      body: '<h1>401</h1>',
+      error: /asks for a login of its own/,
+    },
+    // What Dashboards says in the body still counts, here that it cannot reach the cluster.
+    {
+      challenge: 'Basic realm="Restricted"',
+      loginForm: false,
+      name: 'behind',
+      body: outage,
+      error: /login failed: HTTP 401 .*No Living connections/,
+      again: true,
+    },
+  ];
+
+  for (const { challenge, loginForm, name, body, error, again } of answers) {
+    let asked = 0;
+    const proxy = createWebServer((req, res) => {
+      req.resume();
+      if (req.url === '/auth/login' && !loginForm) {
+        res.writeHead(404, { 'osd-name': 'behind' }).end('{}');
+        return;
+      }
+
+      asked++;
+      const osdName = name ? { 'osd-name': name } : {};
+      res.writeHead(401, { 'www-authenticate': challenge, ...osdName }).end(body);
+    });
+    await new Promise<void>((ready) => proxy.listen(0, '127.0.0.1', ready));
+    open.push({ close: async () => void proxy.close() });
+
+    const { port } = proxy.address() as AddressInfo;
+    const { call } = await connect({ url: `http://127.0.0.1:${port}` });
+    const patterns = () => call('list_index_patterns', { source: 'dev' });
+
+    assert.match((await patterns()).text, error);
+    assert.match((await patterns()).text, again ? error : /rejected before and is not sent again/);
+    assert.equal(asked, again ? 2 : 1);
+  }
+});
+
+test('a 401 that is cut off counts against the password only when its reason arrived', async () => {
+  // Every 401 of this server loses its body on the way.
+  let asked = 0;
+  let loginForm = false;
+  let extra: Record<string, string> = {};
+  const cutOff = createWebServer((req, res) => {
+    const headers = { 'osd-name': 'cut-off', 'content-type': 'application/json' };
+    if (req.url === '/auth/login' && !loginForm) {
+      res.writeHead(404, headers).end('{}');
+      return;
+    }
+
+    asked++;
+    res.writeHead(401, { ...headers, ...extra });
+    res.write('{"statusCode":401,', () => res.destroy());
+  });
+  await new Promise<void>((ready) => cutOff.listen(0, '127.0.0.1', ready));
+  open.push({ close: async () => void cutOff.close() });
+
+  const { port } = cutOff.address() as AddressInfo;
+  const { call } = await connect({ url: `http://127.0.0.1:${port}` });
+  const patterns = () => call('list_index_patterns', { source: 'dev' });
+
+  // Without a login form the reason is in the body, also where a proxy adds a challenge.
+  const withoutReason: Record<string, string>[] = [{}, { 'www-authenticate': 'Negotiate' }];
+  for (const header of withoutReason) {
+    extra = header;
+    assert.match((await patterns()).text, /login failed: HTTP 401/);
+  }
+  assert.equal(asked, 2);
+
+  // The login form gives it in a header, which is there before the body.
+  loginForm = true;
+  extra = { 'www-authenticate': 'Authentication Exception' };
+  assert.match((await patterns()).text, /wrong user name or password/);
+  assert.match((await patterns()).text, /rejected before and is not sent again/);
+  assert.equal(asked, 3);
+});
+
+test('the login form is tried again at the next login after it was missing once', async () => {
+  const { call } = await connect();
+  const patterns = () => call('list_index_patterns', { source: 'dev' });
+
+  // Dashboards gets a login form while the server is running.
+  fake.loginForm = false;
+  await patterns();
+  fake.loginForm = true;
+
+  // An answer like this one makes the session log in again.
+  fake.clusterError = 'No Living connections';
+  await patterns();
+  fake.clusterError = undefined;
+
+  const [loginsBefore, seenBefore] = [fake.logins, fake.passwordsSeen];
+  await patterns();
+  const later = await patterns();
+
+  assert.deepEqual(later.json(), ['app-*', 'logs-*']);
+  assert.equal(fake.logins, loginsBefore + 1);
+  // With a session the password goes out once, at the login.
+  assert.equal(fake.passwordsSeen, seenBefore + 1);
+});
+
+test('a password with letters outside ASCII and a colon goes into the header intact', async () => {
+  const password = 'zażółć:gęślą-jaźń';
+  const { call } = await connect({ env: { PW: password } });
+  fake.loginForm = false;
+  fake.password = password;
+
+  const result = await call('list_index_patterns', { source: 'dev' });
+
+  assert.equal(result.error, false, result.text);
+});
+
+test('a server that is not a Dashboards with the security plugin is not taken for one', async () => {
+  const check = async (
+    headers: Record<string, string>,
+    passwordInHeader: boolean,
+    hint: RegExp,
+  ) => {
+    let sawHeader = false;
+    const other = createWebServer((req, res) => {
+      sawHeader ||= req.headers.authorization !== undefined;
+      res.writeHead(404, headers).end('Not Found');
+    });
+    await new Promise<void>((ready) => other.listen(0, '127.0.0.1', ready));
+    open.push({ close: async () => void other.close() });
+
+    const { port } = other.address() as AddressInfo;
+    const { call } = await connect({ url: `http://127.0.0.1:${port}` });
+    const result = await call('list_index_patterns', { source: 'dev' });
+
+    assert.match(result.text, /login failed: HTTP 404/);
+    assert.match(result.text, /Is this OpenSearch Dashboards with the security plugin\?/);
+    assert.match(result.text, hint);
+    assert.equal(sawHeader, passwordInHeader);
+  };
+
+  // A Dashboards without the plugin has no login form either, so the header is tried there.
+  // A Dashboards under another path than the url names answers the same way.
+  await check({ 'osd-name': 'plain' }, true, /Check the path in the url of the source/);
+  // Any other web server answers 404 too, but without the name of Dashboards.
+  await check({}, false, /A proxy in front of Dashboards must pass the osd-name header on/);
+});
+
+test('closing the server closes its connections to Dashboards', async () => {
+  const own = await startFakeDashboards();
+  open.push(own);
+
+  const { call, server } = await connect({ url: own.url });
+  await call('list_index_patterns', { source: 'dev' });
+  assert.ok((await own.connections()) > 0);
+
+  // Dashboards can ask to keep a connection for two minutes, long enough to outlive it.
+  await server.closeClients();
+
+  // The other side hears of a closed connection a moment later.
+  for (let waited = 0; waited < 1000 && (await own.connections()) > 0; waited += 20) {
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  assert.equal(await own.connections(), 0);
+});
+
+test('closing the server does not wait for a login that is under way', async () => {
+  // A Dashboards of its own, as it answers the login after the test has ended.
+  const slow = await startFakeDashboards();
+  open.push(slow);
+  slow.delayMs = 800;
+
+  const { call, server } = await connect({ url: slow.url });
+
+  const pending = call('list_index_patterns', { source: 'dev' });
+  for (let waited = 0; waited < 1000 && slow.peak === 0; waited += 5) {
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+
+  const started = Date.now();
+  await server.closeClients();
+  assert.ok(Date.now() - started < 400);
+
+  const result = await pending;
+  assert.ok(result.error);
 });
 
 test('the cluster gets a timeout a little under the client timeout', async () => {

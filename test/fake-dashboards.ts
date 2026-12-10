@@ -8,11 +8,63 @@ export type StoredDoc = { _id: string; _source: Doc };
 
 export type FakeDashboards = {
   url: string;
+  /** The password of the user "reader". */
+  password: string;
+  /**
+   * Whether there is a form to post the password to. Without one, as with SAML or OpenID
+   * Connect, the password is only taken in a header.
+   */
+  loginForm: boolean;
+  /** Whether Dashboards has tenants. Without them it hands a tenant header on to the cluster. */
+  multitenancy: boolean;
+  /** Whether Dashboards picks the global tenant when left alone. The stock one picks the private. */
+  prefersGlobalTenant: boolean;
+  /**
+   * Whether Dashboards keeps the saved objects of all tenants in one index. It then cannot
+   * take the name of any tenant next to a session cookie.
+   */
+  aggregationView: boolean;
+  /**
+   * Whether the private tenant is switched on. Dashboards 1 runs the requests for one that
+   * is switched off in the global tenant, without a word.
+   */
+  privateTenant: boolean;
+
+  /** Logins through the form that worked. */
   logins: number;
-  loginAttempts: number;
+  /** Times Dashboards had a password checked, from the form or from a header, right or wrong. */
+  passwordsSeen: number;
   /** Answers the next logins with 403, as a temporary block would. */
   forbidLogin: boolean;
-  tenants: string[];
+  /** What goes wrong when Dashboards asks the cluster, such as "No Living connections". */
+  clusterError?: string;
+  /** A path that a proxy in front of Dashboards answers itself, with a 404 of its own. */
+  blockedPath?: string;
+  /** What such a proxy does with that path instead: it redirects, or cuts the connection. */
+  blockedWith?: 'redirect' | 'reset';
+  /** Whether such a proxy takes the reason out of every 401 that Dashboards gives. */
+  hidesReasons: boolean;
+  /** The tenants that sessions selected with the tenant route. */
+  selectedTenants: string[];
+  /**
+   * The tenant in which Dashboards ran every request that got past the login, under the
+   * name that the cluster knows it by. The global one is the empty text.
+   */
+  clusterTenants: string[];
+  /**
+   * The tenant that every such request named in its header, if any. Dashboards asks the
+   * cluster about the user under that name before it runs the request.
+   */
+  namedTenants: (string | undefined)[];
+  /** Requests that sent a cookie back although there is no login form. */
+  cookiesWithoutForm: number;
+  /**
+   * How many of the next requests that name the global tenant the cluster refuses, as it
+   * does now and then while another request of the same user is under way.
+   */
+  refusalsOfNamedTenant: number;
+  /** The most requests that were open at the same time. */
+  peak: number;
   searches: { index: string; body: Doc }[];
 
   docs: StoredDoc[];
@@ -42,6 +94,8 @@ export type FakeDashboards = {
   stallBody: boolean;
 
   expireSessions(): void;
+  /** Connections that clients still hold open. */
+  connections(): Promise<number>;
   close(): Promise<void>;
 };
 
@@ -85,19 +139,71 @@ const isMixed = (field: string) =>
 const inKeywordIndex = (source: Doc) => source.mixed?.index === 'keyword';
 const esTypesOf = (field: string) => FIELDS.find(([name]) => name === field)?.[2] ?? [];
 
+// The index patterns of the two tenants that every user has, under the names that the
+// cluster knows them by. The global one has none.
+const PATTERNS: Record<string, string[]> = {
+  '': ['logs-*', 'app-*', 'logs-*'],
+  __user__: ['private-*'],
+};
+
+// Dashboards also sets a session cookie for a request that brought its user name and
+// password in a header. The fake is as strict as Dashboards with OpenID Connect, which
+// does not take that cookie when it comes back alone.
+const COOKIE_FOR_HEADER = {
+  'set-cookie': 'security_authentication=Fe26.2**fake; Path=/; HttpOnly',
+};
+
+const NOT_FOUND = { statusCode: 404, error: 'Not Found', message: 'Not Found' };
+const unauthorized = (message: string) => ({ statusCode: 401, error: 'Unauthorized', message });
+
+// What OpenSearch's answer to a wrong password comes to in Dashboards.
+const REJECTED = 'Authentication Exception';
+
+// How the cluster refuses a tenant it does not know. A directory account has many roles,
+// so the tenant comes late in the message.
+const BACKEND_ROLES = Array.from({ length: 30 }, (_, i) => `team-${i}`).join(', ');
+const TENANT_REFUSED = {
+  statusCode: 403,
+  error: 'Forbidden',
+  message:
+    'no permissions for [indices:data/read/search] and ' +
+    `User [name=reader, backend_roles=[${BACKEND_ROLES}], requestedTenant=global]: security_exception`,
+};
+
+// The password is the one the session was opened with. The cluster checks it with every request.
+type FakeSession = { tenant?: string; password: string };
+
+const SERVER_ERROR = {
+  statusCode: 500,
+  error: 'Internal Server Error',
+  message: 'An internal server error occurred.',
+};
+
 const fixture = (name: string) => readFileSync(new URL(`./fixtures/${name}`, import.meta.url));
 
 export async function startFakeDashboards(
   options: { tls?: boolean } = {},
 ): Promise<FakeDashboards> {
-  const sessions = new Set<string>();
+  const sessions = new Map<string, FakeSession>();
 
   const fake: FakeDashboards = {
     url: '',
+    password: PASSWORD,
+    loginForm: true,
+    multitenancy: true,
+    prefersGlobalTenant: false,
+    aggregationView: false,
+    privateTenant: true,
     logins: 0,
-    loginAttempts: 0,
+    passwordsSeen: 0,
     forbidLogin: false,
-    tenants: [],
+    hidesReasons: false,
+    selectedTenants: [],
+    clusterTenants: [],
+    namedTenants: [],
+    cookiesWithoutForm: 0,
+    refusalsOfNamedTenant: 0,
+    peak: 0,
     searches: [],
     docs: [],
     forbidSearch: false,
@@ -112,12 +218,35 @@ export async function startFakeDashboards(
     sentinelSortValues: false,
     stallBody: false,
     expireSessions: () => sessions.clear(),
+    connections: () => new Promise((resolve) => server.getConnections((_, open) => resolve(open))),
     close: () =>
       new Promise((done) => {
         server.closeAllConnections();
         server.close(() => done());
       }),
   };
+
+  /**
+   * The tenant in which Dashboards runs a request, given the one that the request names
+   * and its session. As measured on Dashboards 1.3, 2.18 and 3.10.
+   */
+  const tenantAskedFor = (named: string | undefined, session: FakeSession | undefined) => {
+    // Without multitenancy the name reaches the cluster as it is.
+    if (!fake.multitenancy) {
+      return named ?? '';
+    }
+
+    // Left alone, Dashboards picks the tenant it prefers, unless the session selected another.
+    const preferred = fake.prefersGlobalTenant ? '' : '__user__';
+    const fromSession = session?.tenant ?? preferred;
+    const fromName = named === 'global' ? '' : '__user__';
+
+    const tenant = named ? fromName : fromSession;
+
+    return tenant === '__user__' && !fake.privateTenant ? '' : tenant;
+  };
+
+  let open = 0;
 
   const handle = async (
     req: IncomingMessage,
@@ -136,18 +265,30 @@ export async function startFakeDashboards(
     }
 
     if (path === '/auth/login') {
-      const { username, password } = JSON.parse(text);
-      fake.loginAttempts++;
-      if (fake.forbidLogin) {
-        return send(403, { message: 'Too many requests from this address' });
+      if (!fake.loginForm) {
+        return send(404, NOT_FOUND);
       }
-      if (username !== 'reader' || password !== PASSWORD) {
-        return send(401, { message: 'Unauthorized' });
+
+      const { username, password } = JSON.parse(text);
+      fake.passwordsSeen++;
+      if (fake.forbidLogin) {
+        return send(
+          403,
+          fake.hidesReasons ? '' : { message: 'Too many requests from this address' },
+        );
+      }
+
+      // The form says why in a header. Its body is the same whatever went wrong.
+      const isRight = username === 'reader' && password === fake.password;
+      const failure = fake.clusterError ?? (isRight ? undefined : REJECTED);
+      if (failure) {
+        const reason = fake.hidesReasons ? {} : { 'www-authenticate': failure };
+        return send(401, unauthorized('Unauthorized'), reason);
       }
 
       fake.logins++;
       const id = `sid${fake.logins}`;
-      sessions.add(id);
+      sessions.set(id, { password });
       return send(
         200,
         { username },
@@ -155,46 +296,138 @@ export async function startFakeDashboards(
       );
     }
 
-    const session = /security_authentication=(\w+)/.exec(req.headers.cookie ?? '')?.[1];
-    if (!session || !sessions.has(session)) {
-      const delay = fake.rejectionDelaysMs.shift() ?? 0;
-      await new Promise((resolve) => setTimeout(resolve, delay));
-
-      // Like the security plugin, a rejected session also clears its cookie.
-      const clearCookie = 'security_authentication=; Max-Age=0; Path=/';
-      return send(401, { message: 'Unauthorized' }, { 'set-cookie': clearCookie });
+    if (!fake.loginForm && req.headers.cookie) {
+      fake.cookiesWithoutForm++;
     }
 
+    // A request is let in by the user name and password in its header, or by the cookie
+    // of a session that the form opened.
+    const { authorization } = req.headers;
+    let session: FakeSession | undefined;
+
+    if (authorization !== undefined) {
+      fake.passwordsSeen++;
+
+      // Dashboards has the cluster check the password of every such request.
+      const isRight =
+        authorization === `Basic ${Buffer.from(`reader:${fake.password}`).toString('base64')}`;
+      const failure = fake.clusterError ?? (isRight ? undefined : REJECTED);
+      if (failure) {
+        return send(401, fake.hidesReasons ? 'Authorization Required' : unauthorized(failure));
+      }
+    } else {
+      const id = /security_authentication=(\w+)/.exec(req.headers.cookie ?? '')?.[1];
+      session = fake.loginForm && id !== undefined ? sessions.get(id) : undefined;
+
+      if (!session) {
+        const delay = fake.rejectionDelaysMs.shift() ?? 0;
+        await new Promise((resolve) => setTimeout(resolve, delay));
+
+        // Like the security plugin, a rejected session also clears its cookie.
+        const clearCookie = 'security_authentication=; Max-Age=0; Path=/';
+        return send(401, { message: 'Unauthorized' }, { 'set-cookie': clearCookie });
+      }
+
+      // The session is still good, but Dashboards cannot ask the cluster about its user.
+      if (fake.clusterError) {
+        return send(401, unauthorized('Authentication required'));
+      }
+
+      // The cluster rejects the password of the session, which was changed since the login.
+      // Without multitenancy, Dashboards 2 and 3 answer that with a 500.
+      if (session.password !== fake.password) {
+        fake.passwordsSeen++;
+
+        return fake.multitenancy
+          ? send(401, unauthorized('Authentication required'))
+          : send(500, SERVER_ERROR);
+      }
+    }
+
+    const reply = (status: number, body: unknown, headers: Doc = {}) =>
+      send(status, body, { ...(authorization === undefined ? {} : COOKIE_FOR_HEADER), ...headers });
+
+    // A route that does not check its query takes the tenant from there too.
+    const query = new URL(req.url ?? '', 'http://fake').searchParams;
+    const namedInHeader = req.headers.securitytenant as string | undefined;
+    const named = query.get('security_tenant') ?? namedInHeader;
+
+    // Next to a session cookie, Dashboards 2 and 3 cannot take a name that they turn into
+    // another one for the cluster: "global" always, and any name with the aggregation view.
+    const turnsNameIntoAnother = namedInHeader === 'global' || fake.aggregationView;
+    if (fake.multitenancy && session && namedInHeader !== undefined && turnsNameIntoAnother) {
+      return reply(500, SERVER_ERROR);
+    }
+
+    const tenant = tenantAskedFor(named, session);
+    fake.clusterTenants.push(tenant);
+    fake.namedTenants.push(namedInHeader);
+
     if (fake.redirectTo) {
-      return send(302, '', { location: fake.redirectTo });
+      return reply(302, '', { location: fake.redirectTo });
+    }
+
+    if (path === '/api/v1/auth/authinfo') {
+      // The cluster's own answer, which names the tenant that Dashboards asked it for.
+      return reply(200, { user_name: 'reader', user_requested_tenant: tenant });
+    }
+
+    if (path === '/api/v1/multitenancy/info') {
+      return fake.multitenancy ? reply(200, { multitenancy_enabled: true }) : reply(404, NOT_FOUND);
     }
 
     if (path === '/api/v1/multitenancy/tenant') {
-      fake.tenants.push(JSON.parse(text).tenant);
-      return send(200, '');
+      if (!fake.multitenancy) {
+        return reply(404, NOT_FOUND);
+      }
+      // The tenant is kept in the session, and a header request has none.
+      if (!session) {
+        return reply(400, { statusCode: 400, error: 'Bad Request', message: 'Invalid cookie' });
+      }
+
+      session.tenant = JSON.parse(text).tenant as string;
+      fake.selectedTenants.push(session.tenant);
+      return reply(200, '');
     }
 
     if (path === '/api/saved_objects/_find') {
       if (fake.stallBody) {
         return stall();
       }
+      // This route checks its query, so the tenant cannot be named there.
+      if (query.has('security_tenant')) {
+        const message = '[request query.security_tenant]: definition for this key is missing';
+        return reply(400, { statusCode: 400, error: 'Bad Request', message });
+      }
 
-      const titles = ['logs-*', 'app-*', 'logs-*'];
-      const saved = titles.map((title) => ({ attributes: { title } }));
-      return send(200, { saved_objects: [...saved, { attributes: {} }] });
+      const namesGlobal = fake.multitenancy && namedInHeader === 'global';
+
+      if (namesGlobal && fake.refusalsOfNamedTenant > 0) {
+        fake.refusalsOfNamedTenant--;
+        return reply(403, TENANT_REFUSED);
+      }
+
+      // Without multitenancy "global" gets here as it is, and that is no tenant.
+      const patterns = PATTERNS[tenant];
+      if (!patterns) {
+        return reply(403, TENANT_REFUSED);
+      }
+
+      const saved = patterns.map((title) => ({ attributes: { title } }));
+      return reply(200, { saved_objects: [...saved, { attributes: {} }] });
     }
 
     if (path === '/api/index_patterns/_fields_for_wildcard') {
       const pattern = new URL(req.url ?? '', 'http://fake').searchParams.get('pattern');
       fake.fieldReads++;
       if (fake.failFields) {
-        return send(500, { message: 'An internal server error occurred.' });
+        return reply(500, { message: 'An internal server error occurred.' });
       }
       if (pattern === EMPTY_PATTERN || pattern === PARTLY_EMPTY_PATTERN) {
-        return send(404, { message: 'No indices match pattern' });
+        return reply(404, { message: 'No indices match pattern' });
       }
 
-      return send(200, {
+      return reply(200, {
         // Like Dashboards: aggregatable when one index can aggregate the field.
         fields: FIELDS.map(([name, type, esTypes]) => ({
           name,
@@ -211,7 +444,7 @@ export async function startFakeDashboards(
 
     if (path === '/api/console/proxy') {
       if (fake.forbidSearch) {
-        return send(403, { message: 'no permissions for [indices:data/read/msearch]' });
+        return reply(403, { message: 'no permissions for [indices:data/read/msearch]' });
       }
 
       // One header line and one body line per search.
@@ -226,15 +459,29 @@ export async function startFakeDashboards(
         fake.searches.push({ index: header.index, body });
         responses.push(search(fake, header.index, body));
       }
-      return send(200, { responses });
+      return reply(200, { responses });
     }
 
-    send(404, { message: 'Not Found' });
+    reply(404, NOT_FOUND);
   };
 
   const listener = (req: IncomingMessage, res: import('node:http').ServerResponse) => {
+    if (fake.blockedPath !== undefined && req.url?.startsWith(fake.blockedPath)) {
+      req.resume();
+
+      if (fake.blockedWith === 'reset') {
+        res.destroy();
+      } else if (fake.blockedWith === 'redirect') {
+        res.writeHead(302, { location: '/login' }).end();
+      } else {
+        res.writeHead(404, { 'content-type': 'text/html' }).end('<h1>404 Not Found</h1>');
+      }
+      return;
+    }
+
+    // Dashboards puts its name into every answer.
     const send = (status: number, body: unknown, headers: Doc = {}) => {
-      res.writeHead(status, { 'content-type': 'application/json', ...headers });
+      res.writeHead(status, { 'content-type': 'application/json', 'osd-name': 'fake', ...headers });
       res.end(JSON.stringify(body));
     };
     const stall = () => {
@@ -242,7 +489,9 @@ export async function startFakeDashboards(
       res.write('{"saved_objects": [');
     };
 
-    void handle(req, send, stall);
+    open++;
+    fake.peak = Math.max(fake.peak, open);
+    void handle(req, send, stall).finally(() => open--);
   };
 
   const server: Server = options.tls

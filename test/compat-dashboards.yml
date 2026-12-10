@@ -1,0 +1,44 @@
+# Three more Dashboards for test/compat.ts, next to the one of the demo and on the same cluster.
+
+x-dashboards: &dashboards
+  image: opensearchproject/opensearch-dashboards:${DASHBOARDS_VERSION:-2.18.0}
+  environment:
+    OPENSEARCH_HOSTS: '["https://opensearch:9200"]'
+  # Named, because the 1.0 image has it as its command and would lose it to the flags below.
+  entrypoint: [./opensearch-dashboards-docker-entrypoint.sh]
+  # After the Dashboards of the demo, so that only that one sets up the saved objects index.
+  depends_on:
+    dashboards:
+      condition: service_healthy
+  healthcheck:
+    # 503 while it starts. After that 401, or 200 where the status needs no login.
+    test: >-
+      code=$$(curl -s -o /dev/null -w '%{http_code}' http://localhost:5601/api/status);
+      [ "$$code" = 401 ] || [ "$$code" = 200 ]
+    interval: 5s
+    timeout: 5s
+    retries: 40
+
+services:
+  # People log in with SAML here, so there is no login form to post a password to.
+  dashboards-saml:
+    <<: *dashboards
+    command: [--opensearch_security.auth.type=saml]
+    ports:
+      - '127.0.0.1:5602:5601'
+
+  # Without multitenancy there is no tenant to select.
+  dashboards-one-tenant:
+    <<: *dashboards
+    command: [--opensearch_security.multitenancy.enabled=false]
+    ports:
+      - '127.0.0.1:5603:5601'
+
+  # Both: no login form, and a tenant header would reach the cluster as it is.
+  dashboards-saml-one-tenant:
+    <<: *dashboards
+    command:
+      - --opensearch_security.auth.type=saml
+      - --opensearch_security.multitenancy.enabled=false
+    ports:
+      - '127.0.0.1:5604:5601'

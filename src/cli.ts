@@ -73,6 +73,7 @@ async function main(): Promise<number | undefined> {
   }
 
   warnAboutPlainHttp(config);
+  warnAboutSharedAccounts(config);
 
   if (args.check) {
     return check(config);
@@ -134,6 +135,27 @@ function warnAboutPlainHttp(config: Config): void {
       console.error(
         `mcp-opensearch-dashboards: warning: source '${source.name}' uses http, ` +
           'so its password and logs cross the network unencrypted.',
+      );
+    }
+  }
+}
+
+/**
+ * OpenSearch can mix up the tenants of requests that one user makes side by side. Two
+ * sources that read different tenants with one account then get each other's index patterns.
+ */
+function warnAboutSharedAccounts(config: Config): void {
+  for (const [index, source] of config.sources.entries()) {
+    const earlier = config.sources.slice(0, index);
+    const other = earlier.find(
+      ({ user, tenant }) => user === source.user && tenant !== source.tenant,
+    );
+
+    if (other) {
+      console.error(
+        `mcp-opensearch-dashboards: warning: sources '${other.name}' and '${source.name}' use ` +
+          `the account '${source.user}' with different tenants. If they reach the same cluster, ` +
+          "calls made side by side can return each other's index patterns.",
       );
     }
   }

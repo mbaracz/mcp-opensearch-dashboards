@@ -114,6 +114,29 @@ test('a plain http source on another host gets a warning, a local one does not',
   assert.doesNotMatch(local.stderr, /warning/);
 });
 
+test('two sources with one account get a warning when their tenants differ', async () => {
+  const source = (name: string, tenant: string, user = 'reader') =>
+    `[[source]]\nname = "${name}"\nurl = "${fake.url}"\nuser = "${user}"\n` +
+    `password_env = "PW"\ntenant = "${tenant}"\n`;
+
+  const path = join(dir, 'tenants.toml');
+  writeFileSync(path, source('shared', 'global') + source('own', 'private'));
+
+  const result = await run(['--config', path, '--check'], { PW: PASSWORD });
+  assert.match(
+    result.stderr,
+    /warning: sources 'shared' and 'own' use the account 'reader' with different tenants/,
+  );
+
+  // The same tenant, or another tenant with another account.
+  for (const other of [source('other', 'global'), source('other', 'private', 'someone')]) {
+    writeFileSync(path, source('shared', 'global') + other);
+
+    const quiet = await run(['--config', path, '--check'], { PW: PASSWORD });
+    assert.doesNotMatch(quiet.stderr, /warning/);
+  }
+});
+
 test('--help says what --check does', async () => {
   const result = await run(['--help']);
 
