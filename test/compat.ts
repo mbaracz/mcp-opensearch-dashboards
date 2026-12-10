@@ -1,5 +1,6 @@
 // Runs the demo on the given OpenSearch versions and reports where the server works.
 // It restarts the demo stack for every version and leaves it stopped.
+// Next to the Dashboards of the demo it starts three more, see compat-dashboards.yml.
 //
 //   node test/compat.ts [--rmi] 2.18.0 2.19.8/2.19.7 ...   (OpenSearch[/Dashboards])
 import assert from 'node:assert/strict';
@@ -14,12 +15,25 @@ type Env = Record<string, string>;
 
 const ROOT = join(import.meta.dirname, '..');
 const NODE = process.execPath;
-const COMPOSE = ['compose', '-f', 'examples/demo/docker-compose.yml'];
+const COMPOSE = [
+  'compose',
+  '-f',
+  'examples/demo/docker-compose.yml',
+  '-f',
+  'test/compat-dashboards.yml',
+];
 const READER: Env = {
   OSD_MCP_SOURCES: 'http://localhost:5601',
   OSD_MCP_USER: 'mcp-reader',
   OSD_MCP_PASSWORD: 'Order-Trace-73!qk',
 };
+// The Dashboards of the demo, and the three of compat-dashboards.yml.
+const DASHBOARDS: [name: string, settings: Env][] = [
+  ['Dashboards with a login form', {}],
+  ['Dashboards with SAML', { OSD_MCP_SOURCES: 'http://localhost:5602' }],
+  ['Dashboards without multitenancy', { OSD_MCP_SOURCES: 'http://localhost:5603' }],
+  ['Dashboards with SAML and without multitenancy', { OSD_MCP_SOURCES: 'http://localhost:5604' }],
+];
 
 function run(command: string, args: string[], env: Env = {}): string {
   const result = spawnSync(command, args, {
@@ -54,11 +68,11 @@ function stackEnv(spec: string): Env {
 }
 
 /**
- * Calls the tools the way an agent does, over stdio, against the data of the demo seed.
+ * The server as an agent runs it, over stdio, with these settings on top of the reader's.
  */
-async function checkTools(): Promise<void> {
+async function connect(settings: Env = {}) {
   const client = new Client({ name: 'compat', version: '0' });
-  const env = { ...process.env, ...READER } as Env;
+  const env = { ...process.env, ...READER, ...settings } as Env;
   await client.connect(
     new StdioClientTransport({ command: NODE, args: ['src/cli.ts'], cwd: ROOT, env }),
   );
@@ -70,6 +84,15 @@ async function checkTools(): Promise<void> {
 
     return JSON.parse(text);
   };
+
+  return { call, close: () => client.close() };
+}
+
+/**
+ * Calls the tools the way an agent does, against the data of the demo seed.
+ */
+async function checkTools(): Promise<void> {
+  const { call, close } = await connect();
 
   try {
     const logs = { index_pattern: 'logs-*' };
@@ -123,7 +146,7 @@ async function checkTools(): Promise<void> {
     const ids = [...first.logs, ...second.logs].map((line: { id: string }) => line.id);
     assert.equal(new Set(ids).size, 10, 'two pages without a repeated line');
   } finally {
-    await client.close();
+    await close();
   }
 }
 
@@ -205,26 +228,14 @@ async function seedMixedIndices(env: Env): Promise<void> {
  * to a terms aggregation, and the keys of the types the demo logs do not have.
  */
 async function checkMixedIndices(): Promise<void> {
-  const client = new Client({ name: 'compat', version: '0' });
-  const env = { ...process.env, ...READER } as Env;
-  await client.connect(
-    new StdioClientTransport({ command: NODE, args: ['src/cli.ts'], cwd: ROOT, env }),
-  );
+  const { call, close } = await connect();
 
   try {
-    const result = await client.callTool({
-      name: 'summarize_logs',
-      arguments: {
-        source: 'default',
-        index_pattern: 'logs-compat-*',
-        from: 'now-7d',
-        top_fields: ['c.level', 'c.severity', 'c.size', 'c.retried', 'c.client', 'c.items.sku'],
-      },
+    const { total, note, top } = await call('summarize_logs', {
+      index_pattern: 'logs-compat-*',
+      from: 'now-7d',
+      top_fields: ['c.level', 'c.severity', 'c.size', 'c.retried', 'c.client', 'c.items.sku'],
     });
-    const text = (result.content as { text: string }[])[0]!.text;
-    assert.ok(!result.isError, text);
-
-    const { total, note, top } = JSON.parse(text);
     assert.equal(total, 5, 'lines of both indices, so no shard failed');
     assert.doesNotMatch(note, /Incomplete/);
     assert.match(note, /Not counted: c\.severity, c\.items\.sku\./);
@@ -254,8 +265,103 @@ async function checkMixedIndices(): Promise<void> {
     ]);
     assert.equal(top['c.client'].missing, 3);
   } finally {
-    await client.close();
+    await close();
   }
+}
+
+/**
+ * Checks the index patterns of the tenant, first alone and then four times next to four
+ * searches, round after round. OpenSearch can mix up the tenants of requests that one
+ * user makes side by side. A session that leaves room for that reads another tenant's
+ * patterns now and then, or is refused.
+ */
+async function checkTenant(settings: Env, expected: string[]): Promise<void> {
+  const { call, close } = await connect(settings);
+  const patterns = () => call('list_index_patterns');
+  const search = () => call('search_logs', { index_pattern: 'logs-*', from: 'now-1h', limit: 1 });
+
+  try {
+    assert.deepEqual(await patterns(), expected);
+
+    for (let round = 1; round <= 40; round++) {
+      const [lists] = await Promise.all([
+        Promise.all(Array.from({ length: 4 }, patterns)),
+        Promise.all(Array.from({ length: 4 }, search)),
+      ]);
+
+      for (const list of lists) {
+        assert.deepEqual(list, expected, `round ${round} of calls side by side`);
+      }
+    }
+  } finally {
+    await close();
+  }
+}
+
+/**
+ * A wrong password has to be told from a login that Dashboards could not get checked,
+ * as only the first is held back. Dashboards words the two differently, and the server
+ * goes by those words.
+ */
+function checkWrongPassword(settings: Env): void {
+  const env = { ...process.env, ...READER, ...settings, OSD_MCP_PASSWORD: 'not-the-password' };
+  const { stderr } = spawnSync(NODE, ['src/cli.ts', '--check'], {
+    cwd: ROOT,
+    env,
+    encoding: 'utf8',
+  });
+
+  assert.match(stderr, /wrong user name or password/);
+}
+
+/**
+ * An index pattern that only the private tenant of the reader has. An empty list would
+ * not tell that tenant from a failed choice, and the global one has logs-*.
+ */
+async function savePrivatePattern(): Promise<void> {
+  const env = { ...READER, OSD_MCP_TENANT: 'private' };
+  const session = new Session(configFromEnv(env)!.sources[0]!, env);
+
+  try {
+    await session.request(
+      'Saving an index pattern',
+      '/api/saved_objects/index-pattern/private?overwrite=true',
+      {
+        method: 'POST',
+        body: JSON.stringify({ attributes: { title: 'private-*' } }),
+        contentType: 'application/json',
+      },
+    );
+  } finally {
+    await session.close();
+  }
+}
+
+/**
+ * A session with a cookie names the private tenant only where Dashboards is seen to ask the
+ * cluster for it when a request names it. A session that goes without the name still reads
+ * the right tenant most of the time, so the check of the tenant would not tell.
+ */
+async function checkPrivateTenantName(): Promise<void> {
+  const { OSD_MCP_SOURCES: url, OSD_MCP_USER: username, OSD_MCP_PASSWORD: password } = READER;
+  const headers = { 'osd-xsrf': 'true', 'content-type': 'application/json' };
+
+  const login = await fetch(`${url}/auth/login`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ username, password }),
+  });
+  const cookie = login.headers
+    .getSetCookie()
+    .map((setCookie) => setCookie.split(';', 1)[0])
+    .join('; ');
+
+  const account = await fetch(`${url}/api/v1/auth/authinfo`, {
+    headers: { ...headers, cookie, securitytenant: '__user__' },
+  });
+  const { user_requested_tenant: asked } = (await account.json()) as Record<string, unknown>;
+
+  assert.equal(asked, '__user__');
 }
 
 async function tryVersion(spec: string, removeImages: boolean): Promise<string> {
@@ -266,12 +372,23 @@ async function tryVersion(spec: string, removeImages: boolean): Promise<string> 
     run('docker', [...COMPOSE, 'up', '-d', '--wait', '--wait-timeout', '300'], env);
     step = 'seed';
     run(NODE, ['examples/demo/seed.ts'], env);
-    step = 'check';
-    run(NODE, ['src/cli.ts', '--check'], READER);
-    step = 'private tenant';
-    run(NODE, ['src/cli.ts', '--check'], { ...READER, OSD_MCP_TENANT: 'private' });
     step = 'tools';
     await checkTools();
+    step = 'private pattern';
+    await savePrivatePattern();
+    step = 'private tenant name';
+    await checkPrivateTenantName();
+
+    for (const [name, settings] of DASHBOARDS) {
+      step = `${name}, check`;
+      run(NODE, ['src/cli.ts', '--check'], { ...READER, ...settings });
+      step = `${name}, global tenant`;
+      await checkTenant(settings, ['logs-*']);
+      step = `${name}, private tenant`;
+      await checkTenant({ ...settings, OSD_MCP_TENANT: 'private' }, ['private-*']);
+      step = `${name}, wrong password`;
+      checkWrongPassword(settings);
+    }
     step = 'mixed mappings';
     await seedMixedIndices(env);
     await checkMixedIndices();

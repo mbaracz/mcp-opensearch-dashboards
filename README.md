@@ -4,7 +4,7 @@
 [![mcp-opensearch-dashboards MCP server](https://glama.ai/mcp/servers/mbaracz/mcp-opensearch-dashboards/badges/score.svg)](https://glama.ai/mcp/servers/mbaracz/mcp-opensearch-dashboards)
 
 MCP server for OpenSearch Dashboards: an AI agent searches your logs and pulls one trace grouped by Kubernetes namespace and app, so it can tell which service broke a request.
-It needs only the Dashboards URL, a user name and a password, so it also works where the OpenSearch API is closed.
+It needs only the Dashboards URL, a user name and a password that OpenSearch checks itself, so it also works where the OpenSearch API is closed and where people log in to Dashboards with single sign-on.
 
 ![Claude Code is asked why checkout failed for order 123 and finds that fraud-check in the risk namespace cannot reach its Redis](docs/demo.gif)
 
@@ -15,20 +15,26 @@ Recorded with Claude Code on the [local demo](examples/demo), sped up 2x.
 Working out where a request failed usually means opening Dashboards, searching one service, copying the trace id, and searching again in the next namespace.
 An agent can do that loop on its own if it can run the searches.
 
-This server talks to Dashboards the way the browser does:
-it logs in with the login form, keeps the session cookie and sends its searches through the Dev Tools console proxy.
+This server needs nothing but Dashboards:
+it logs in there with a user name and a password, and its searches go through the Dev Tools console proxy.
 
 ## When to use it
 
 Use it when:
 
 - The OpenSearch API is not reachable from where the agent runs, but Dashboards is.
-- You log in to Dashboards with a user name and a password.
+- You have an account with a password that OpenSearch checks itself: an internal user, or a
+  directory account (LDAP, Active Directory). People can log in to Dashboards with the login
+  form, SAML or OpenID Connect.
 - You want the agent to search logs and follow a trace id across namespaces and apps.
 
 Use something else when:
 
-- Dashboards only lets you in through SSO (SAML, OIDC). The server needs the login form.
+- Your only account is a single sign-on identity (SAML, OpenID Connect) and nobody can give you one
+  with a password. The server cannot log in at an identity provider.
+- Dashboards is behind a reverse proxy that does the login itself, such as oauth2-proxy, and the
+  proxy lets no request through without its own session. The server works where the proxy lets
+  the paths `/auth/login` and `/api/` through to Dashboards, which checks the password there itself.
 - You run Elastic Kibana or Open Distro. Only OpenSearch Dashboards is supported.
 - The agent can reach the OpenSearch API directly. A server that uses the API can do more than
   search logs.
@@ -41,13 +47,16 @@ Use something else when:
 You need:
 
 - Node.js 22.19 or newer.
-- OpenSearch Dashboards with the security plugin and its login form (user name and password).
+- OpenSearch Dashboards with the security plugin, and an account whose password OpenSearch checks
+  itself: an internal user or a directory account.
 - The Dev Tools console enabled in Dashboards, and an account that can use it and read the log
   indices. All searches go through the console.
 
 Tested with the latest patch of every minor release of OpenSearch and OpenSearch Dashboards from 1.0
-to 3.10, in the Global and the Private tenant. `node test/compat.ts <version>` runs the same test on
-another version.
+to 3.10: with and without a login form, with and without multitenancy, in the Global and the
+Private tenant. `node test/compat.ts <version>` runs the same test on another version.
+[docs/login.md](docs/login.md#tested-with) lists the single sign-on, directory and proxy set-ups it
+was tried with.
 
 Your MCP client starts and stops the server itself, so there is nothing to keep running. The whole
 setup can live in the client's MCP config: the Dashboards URLs, one user and one password.
@@ -190,9 +199,13 @@ full rights to an index with the user's own name (the `own_index` role), so a us
 
 ### What leaves your cluster
 
-The server talks only to the Dashboards URLs you configure and writes nothing to disk. It sends the
-login, the tenant choice for its own session, and reads: the saved index patterns, the fields of a
-pattern, and searches through the console.
+The server talks only to the Dashboards URLs you configure and writes nothing to disk. It logs in,
+chooses the tenant and then only reads: the saved index patterns, the fields of a pattern, and
+searches through the console.
+
+Where Dashboards has a login form, the server logs in there and keeps the session cookie in memory,
+as a browser does. Where it has none, because people log in with SAML or OpenID Connect, every
+request carries the user name and the password in the `Authorization` header instead.
 
 The model receives what the tools return: log lines (the raw document only with `include_source`),
 counts and the most common values of the counted fields, field names, index pattern names, and for
@@ -203,6 +216,11 @@ Code saves a result of more than 50 000 characters to a file.
 
 Passwords are read from environment variables. A `password` key in the config file is rejected, and
 so is a URL with credentials in it. Passwords are never logged or returned to the agent.
+
+A password that OpenSearch rejects is not sent again until you correct it and restart the server.
+A wrong password in the settings therefore fails once for each source and not with every tool
+call, which matters for a directory account that gets locked after a few failures.
+[docs/login.md](docs/login.md#passwords) says what else counts as a rejected password.
 
 `allow_self_signed = true` in the config file turns off certificate verification for one source,
 and `OSD_MCP_ALLOW_SELF_SIGNED=true` for all of them. An `http://` URL sends the password and the
@@ -217,6 +235,12 @@ with log content. Logs can also contain personal data, and that data reaches the
 ## Limitations
 
 - Only the Global and the Private tenant can be used.
+- Give the server an account of its own. An account that is used in two tenants at the same
+  moment now and then gets a list of index patterns from the wrong one.
+- A proxy in front of Dashboards must pass on the `Authorization` and `securitytenant` headers of
+  the requests and the `osd-name` header of the answers.
+- [docs/login.md](docs/login.md) has the details of these two, and the other limits of tenants
+  and proxies.
 - The call flow is the order in which apps first appear in the trace. Span and parent ids are
   returned but not used to build a tree.
 - The per-app counts, the flow and the duration of a `get_trace` result cover the lines in that
